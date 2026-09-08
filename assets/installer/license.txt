@@ -1,0 +1,7 @@
+NovaSync
+Copyright (c) 2026 NovaSync
+
+Permission is granted to use this software to sync databases you are authorized to access.
+
+Do not use NovaSync to copy data you do not own or are not allowed to replicate.
+Passwords are stored encrypted with the operating system keychain when available.

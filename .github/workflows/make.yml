@@ -1,0 +1,33 @@
+name: Make
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  make:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            script: make:mac
+          - os: windows-latest
+            script: make:win
+          - os: ubuntu-latest
+            script: make:linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node scripts/generate-branding.js
+      - run: npm run ${{ matrix.script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: novasync-${{ matrix.os }}
+          path: out/make

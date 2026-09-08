@@ -1,0 +1,279 @@
+import {
+  EraserIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  Table2Icon,
+  Trash2Icon,
+} from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Separator } from '@/components/ui/separator';
+import { ENGINE_LABELS, getEngineMeta, redactUri } from '@shared/engines';
+import { formatRows } from '@/lib/format';
+import { KindGlyph, statusLabel, StatusDot } from '@/components/db-visuals';
+import type { Connection } from '@shared/types';
+import { useState } from 'react';
+
+/**
+ * Labeled metadata cell on the connection detail card.
+ *
+ * @param label - Field name.
+ * @param value - Field value.
+ */
+function Meta({ label, value }: { label: string; value: string }) {
+  return (
+    <div className='flex flex-col gap-0.5'>
+      <dt className='font-mono text-[0.65rem] tracking-wide text-muted-foreground uppercase'>
+        {label}
+      </dt>
+      <dd className='truncate font-mono text-sm text-foreground'>{value}</dd>
+    </div>
+  );
+}
+
+/**
+ * Connection overview: URI, fields, introspected resources, refresh and delete.
+ *
+ * @param connection - Selected connection.
+ * @param onSync - Opens the sync page with this connection as source.
+ * @param onRefresh - Reloads connections from disk after introspect/delete.
+ * @param onDeleted - Navigates away after delete.
+ */
+export function ConnectionDetailView({
+  connection,
+  onSync,
+  onRefresh,
+  onDeleted,
+}: {
+  connection: Connection;
+  onSync: (id: string) => void;
+  onRefresh: () => Promise<void> | void;
+  onDeleted: () => Promise<void> | void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [clearError, setClearError] = useState('');
+  const meta = getEngineMeta(connection.engine);
+  const canClearData =
+    connection.kind === 'local' && connection.engine === 'redis';
+  const uri = redactUri(
+    connection.engine,
+    connection.username,
+    connection.host,
+    connection.port,
+    connection.database,
+    connection.ssl,
+  );
+
+  /**
+   * Re-runs introspection against the live database.
+   */
+  async function refreshTables() {
+    setBusy(true);
+    try {
+      await window.electronAPI.connections.introspect(connection.id);
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * FLUSHDB on a local Redis connection, then re-introspects key groups.
+   *
+   * @returns Resolves after the user confirms or cancels.
+   */
+  async function clearData() {
+    if (
+      !window.confirm(
+        'Flush all keys in this Redis database? This cannot be undone.',
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setClearError('');
+    try {
+      const result = await window.electronAPI.connections.clearData(
+        connection.id,
+      );
+      if (!result.ok) {
+        setClearError(result.error ?? 'Failed to clear Redis data');
+        return;
+      }
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * Deletes the connection and its stored secrets.
+   */
+  async function remove() {
+    setBusy(true);
+    try {
+      await window.electronAPI.connections.delete(connection.id);
+      await onDeleted();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto">
+      <div className='flex items-start justify-between gap-4 border-b border-border p-5'>
+        <div className='flex min-w-0 items-start gap-3'>
+          <KindGlyph kind={connection.kind} className='size-10' />
+          <div className='min-w-0'>
+            <div className='flex items-center gap-2'>
+              <h1 className='truncate text-lg font-semibold'>
+                {connection.name}
+              </h1>
+              <Badge variant='secondary' className='capitalize'>
+                {connection.kind}
+              </Badge>
+            </div>
+            <div className='mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground'>
+              <span>
+                {connection.provider ?? ENGINE_LABELS[connection.engine]}
+              </span>
+              <span className='text-muted-foreground/40'>·</span>
+              <span>{ENGINE_LABELS[connection.engine]}</span>
+              <span className='text-muted-foreground/40'>·</span>
+              <span className='inline-flex items-center gap-1.5'>
+                <StatusDot status={connection.status} />
+                {statusLabel(connection.status)}
+              </span>
+            </div>
+            {(connection.lastError || clearError) && (
+              <p className='mt-1 font-mono text-xs text-destructive'>
+                {clearError || connection.lastError}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className='flex items-center gap-2'>
+          <Button
+            variant='outline'
+            onClick={() => void refreshTables()}
+            disabled={busy}>
+            <RefreshCwIcon data-icon='inline-start' />
+            Refresh
+          </Button>
+          {canClearData && (
+            <Button
+              variant='destructive'
+              onClick={() => void clearData()}
+              disabled={busy}>
+              <EraserIcon data-icon='inline-start' />
+              Clear data
+            </Button>
+          )}
+          <Button
+            variant='outline'
+            onClick={() => void remove()}
+            disabled={busy}>
+            <Trash2Icon data-icon='inline-start' />
+            Delete
+          </Button>
+          <Button onClick={() => onSync(connection.id)}>
+            <RefreshCwIcon data-icon='inline-start' />
+            Sync
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-6 p-5">
+          <div className='flex flex-col gap-2'>
+            <span className='font-mono text-[0.65rem] tracking-widest text-muted-foreground uppercase'>
+              Connection string
+            </span>
+            <div className='flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5'>
+              <code className='flex-1 truncate font-mono text-sm text-foreground'>
+                {uri}
+              </code>
+              {connection.ssl && (
+                <Badge variant='outline' className='gap-1 text-cloud'>
+                  <ShieldCheckIcon />
+                  SSL
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <dl className='grid grid-cols-2 gap-4 rounded-lg border border-border bg-card p-4 sm:grid-cols-3'>
+            <Meta label='Host' value={connection.host || '—'} />
+            <Meta label='Port' value={connection.port || '—'} />
+            <Meta label='Database' value={connection.database || '—'} />
+            <Meta label='Username' value={connection.username || '—'} />
+            <Meta label='Engine' value={ENGINE_LABELS[connection.engine]} />
+            <Meta
+              label='SSL'
+              value={connection.ssl ? 'Required' : 'Disabled'}
+            />
+          </dl>
+
+          <div className='flex flex-col gap-2'>
+            <div className='flex items-center justify-between'>
+              <span className='flex items-center gap-2 text-sm font-medium'>
+                <Table2Icon className='size-4 text-muted-foreground' />
+                {meta.resourceLabel}
+                <span className='font-mono text-xs text-muted-foreground'>
+                  {connection.tables.length}
+                </span>
+              </span>
+            </div>
+
+            {connection.tables.length === 0 ? (
+              <div className='rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground'>
+                No {meta.resourceLabel.toLowerCase()} introspected yet. Click
+                Refresh to scan this database.
+              </div>
+            ) : (
+              <div className='rounded-lg border border-border'>
+                <div className='flex items-center gap-3 border-b border-border bg-muted/40 px-3 py-2 font-mono text-[0.65rem] tracking-wide text-muted-foreground uppercase'>
+                  <span className='flex-1'>Name</span>
+                  <span className='w-20 text-right'>Rows</span>
+                  <span className='w-20 text-right'>Size</span>
+                </div>
+                {connection.tables.map((t, i) => (
+                  <div key={`${t.schema ?? ''}.${t.name}`}>
+                    {i > 0 && <Separator />}
+                    <div className='flex items-center gap-3 px-3 py-2 text-sm'>
+                      <span className='flex flex-1 items-center gap-2 truncate'>
+                        {t.schema && (
+                          <span className='font-mono text-muted-foreground/60'>
+                            {t.schema}.
+                          </span>
+                        )}
+                        <span className='truncate font-mono'>{t.name}</span>
+                      </span>
+                      <span className='w-20 text-right font-mono text-muted-foreground'>
+                        {formatRows(t.rows ?? 0)}
+                      </span>
+                      <span className='w-20 text-right font-mono text-muted-foreground'>
+                        {t.sizeBytes ? formatSize(t.sizeBytes) : '—'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Formats byte counts for the detail table.
+ *
+ * @param bytes - Size in bytes.
+ * @returns Human-readable size.
+ */
+function formatSize(bytes: number): string {
+  if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GB`;
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
