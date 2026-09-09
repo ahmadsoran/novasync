@@ -129,7 +129,9 @@ module.exports = {
       name: '@electron-forge/maker-deb',
       config: {
         options: {
+          // Debian package id must be lowercase; bin must match packager executableName.
           name: 'novasync',
+          bin: 'NovaSync',
           productName: 'NovaSync',
           genericName: 'Database Sync',
           description: 'Sync cloud databases down to your local machine.',
@@ -144,6 +146,7 @@ module.exports = {
       config: {
         options: {
           name: 'novasync',
+          bin: 'NovaSync',
           productName: 'NovaSync',
           genericName: 'Database Sync',
           icon: path.resolve(__dirname, 'assets/icons/icon.png'),
