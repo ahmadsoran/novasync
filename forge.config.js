@@ -83,10 +83,19 @@ module.exports = {
     {
       name: '@felixrieseberg/electron-forge-maker-nsis',
       config: {
-        getAdditionalConfig: () => ({
+        /**
+         * Returns electron-builder options for the NSIS maker.
+         * Publish is off: CI already uploads artifacts and creates the GitHub Release.
+         *
+         * @returns {Promise<Record<string, unknown>>} App-builder config merged into `buildForge()`.
+         */
+        getAppBuilderConfig: async () => ({
           productName: 'NovaSync',
           appId: 'com.novasync.app',
           artifactName: '${productName} Setup ${version} ${arch}.${ext}',
+          icon: path.resolve(__dirname, 'assets/icons/icon.ico'),
+          // Empty list disables auto GitHub publish (null still infers GH_TOKEN in CI).
+          publish: [],
           nsis: {
             oneClick: false,
             allowToChangeInstallationDirectory: true,
