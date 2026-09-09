@@ -43,6 +43,16 @@ import { SyncTerminal } from '@/components/sync-terminal';
 type Phase = 'configure' | 'running' | 'done';
 
 /**
+ * Live job snapshot for chrome outside SyncView (title bar, sidebar).
+ * Null means configure / dismissed — the shell may unmount this page.
+ */
+export type SyncJobSnapshot = {
+  phase: 'running' | 'done';
+  progress: SyncProgress | null;
+  result: SyncDone | null;
+};
+
+/**
  * Collapsible advanced options block under a connection picker.
  *
  * @param children - Toggle rows.
@@ -191,17 +201,20 @@ function defaultSourceId(
  * @param initialSourceId - Optional preselected cloud source.
  * @param onClose - Leaves the sync page (cancel or done).
  * @param onRefresh - Reloads connections after a clone creates a new local target.
+ * @param onJobChange - Pushes running/done state to the shell so chrome can show progress.
  */
 export function SyncView({
   connections,
   initialSourceId,
   onClose,
   onRefresh,
+  onJobChange,
 }: {
   connections: Connection[];
   initialSourceId?: string;
   onClose: () => void;
   onRefresh?: () => Promise<void> | void;
+  onJobChange?: (job: SyncJobSnapshot | null) => void;
 }) {
   const cloud = useMemo(
     () => connections.filter((c) => c.kind === 'cloud'),
@@ -254,10 +267,20 @@ export function SyncView({
 
   useEffect(() => {
     return () => {
+      // Drop IPC listeners on unmount, but do not cancel the job — leaving
+      // the page only hides this view while a run is still in flight.
       clearListeners();
-      void window.electronAPI.sync.cancel();
     };
   }, []);
+
+  useEffect(() => {
+    // Shell keeps this view mounted (hidden) while a job is running or done.
+    if (phase === 'running' || phase === 'done') {
+      onJobChange?.({ phase, progress, result });
+      return;
+    }
+    onJobChange?.(null);
+  }, [phase, progress, result, onJobChange]);
 
   useEffect(() => {
     const src = connections.find((c) => c.id === sourceId);
@@ -390,6 +413,23 @@ export function SyncView({
    */
   async function cancelRunning() {
     await window.electronAPI.sync.cancel();
+  }
+
+  /**
+   * Returns to the configure form and clears the shell job chip.
+   */
+  function backToConfig() {
+    setPhase('configure');
+    setResult(null);
+    setProgress(null);
+  }
+
+  /**
+   * Dismisses a finished job and leaves the sync page.
+   */
+  function finishSync() {
+    onJobChange?.(null);
+    onClose();
   }
 
   return (
@@ -634,10 +674,10 @@ export function SyncView({
                   : (result?.error ?? 'Sync failed')}
             </span>
             <div className='flex items-center gap-2'>
-              <Button variant='outline' onClick={() => setPhase('configure')}>
+              <Button variant='outline' onClick={backToConfig}>
                 Back to config
               </Button>
-              <Button onClick={onClose}>Done</Button>
+              <Button onClick={finishSync}>Done</Button>
             </div>
           </>
         )}

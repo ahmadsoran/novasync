@@ -2,7 +2,17 @@ import sql from 'mssql';
 import type { ConnectionConfig } from '@shared/types';
 import { assertDatabaseName } from '@shared/uri';
 import { hostOf, portOf, withDatabase } from './config';
-import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+import {
+  inferSqlType,
+  throwIfAborted,
+  toJsonValue,
+  type DbAdapter,
+  type LoadOpts,
+  type LoadSession,
+  type PrepareOpts,
+  type StreamOpts,
+  type WriteOpts,
+} from './types';
 
 const MAINTENANCE_DB = 'master';
 
@@ -14,6 +24,65 @@ const MAINTENANCE_DB = 'master';
  */
 function quoteMssql(ident: string): string {
   return `[${ident.replaceAll(']', ']]')}]`;
+}
+
+/**
+ * Quoted schema.table using SQL Server brackets.
+ *
+ * @param resource - Table resource.
+ * @returns `[schema].[table]`.
+ */
+function tableSql(resource: { schema?: string; name: string }): string {
+  return `${quoteMssql(resource.schema ?? 'dbo')}.${quoteMssql(resource.name)}`;
+}
+
+/**
+ * SQL Server allows at most 2100 parameters per RPC. Chunk so multi-row INSERT stays legal.
+ *
+ * @param columnCount - Columns per row.
+ * @returns Max rows per INSERT statement.
+ */
+function mssqlChunkSize(columnCount: number): number {
+  if (columnCount <= 0) return 1;
+  return Math.max(1, Math.floor(2000 / columnCount));
+}
+
+/**
+ * Inserts rows with multi-value INSERT on an open pool, chunked for the 2100-parameter cap.
+ *
+ * @param pool - Open mssql pool.
+ * @param table - Quoted table identifier.
+ * @param rows - Batch to insert.
+ * @param signal - Optional abort signal.
+ */
+async function insertMssqlBatch(
+  pool: sql.ConnectionPool,
+  table: string,
+  rows: Record<string, unknown>[],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!rows.length) return;
+  const keys = Object.keys(rows[0]);
+  const colList = keys.map((k) => quoteMssql(k)).join(', ');
+  const chunkSize = mssqlChunkSize(keys.length);
+  for (let offset = 0; offset < rows.length; offset += chunkSize) {
+    throwIfAborted(signal);
+    const chunk = rows.slice(offset, offset + chunkSize);
+    const req = pool.request();
+    const tuples: string[] = [];
+    let i = 0;
+    for (const row of chunk) {
+      const placeholders: string[] = [];
+      for (const key of keys) {
+        const param = `p${i}`;
+        req.input(param, serialize(row[key]));
+        placeholders.push(`@${param}`);
+        i += 1;
+      }
+      tuples.push(`(${placeholders.join(', ')})`);
+    }
+    await req.query(`INSERT INTO ${table} (${colList}) VALUES ${tuples.join(', ')}`);
+  }
 }
 
 /**
@@ -94,16 +163,52 @@ export const mssqlAdapter: DbAdapter = {
 
   async *streamRows(cfg, resource, opts?: StreamOpts) {
     const pool = await sql.connect(poolConfig(cfg));
+    const table = tableSql(resource);
+    const request = pool.request();
+    request.stream = true;
+    const pending: Record<string, unknown>[] = [];
+    let done = false;
+    let error: unknown;
+    let notify: (() => void) | undefined;
+
+    request.on('row', (row: Record<string, unknown>) => {
+      pending.push(row);
+      if (pending.length > 2000) request.pause();
+      notify?.();
+    });
+    request.on('error', (err: Error) => {
+      error = err;
+      notify?.();
+    });
+    request.on('done', () => {
+      done = true;
+      notify?.();
+    });
+    void request.query(`SELECT * FROM ${table}`);
+
     try {
-      const table = `${quoteIdent(resource.schema ?? 'dbo')}.${quoteIdent(resource.name)}`;
-      const result = await pool.request().query(`SELECT * FROM ${table}`);
-      for (const row of result.recordset as Record<string, unknown>[]) {
+      while (true) {
         throwIfAborted(opts?.signal);
-        const mapped: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
-        yield mapped;
+        if (error) throw error;
+        if (pending.length) {
+          const row = pending.shift()!;
+          if (pending.length < 500) request.resume();
+          const mapped: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+          yield mapped;
+          continue;
+        }
+        if (done) return;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
       }
     } finally {
+      try {
+        request.cancel();
+      } catch {
+        // Query already finished.
+      }
       await pool.close();
     }
   },
@@ -111,18 +216,18 @@ export const mssqlAdapter: DbAdapter = {
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const pool = await sql.connect(poolConfig(cfg));
     const schema = resource.schema ?? 'dbo';
-    const table = `${quoteIdent(schema)}.${quoteIdent(resource.name)}`;
+    const table = tableSql(resource);
     try {
       if (opts.disableFk) await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
-      await pool.request().query(`IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = '${schema.replaceAll("'", "''")}') EXEC('CREATE SCHEMA ${quoteIdent(schema)}')`);
+      await pool.request().query(`IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = '${schema.replaceAll("'", "''")}') EXEC('CREATE SCHEMA ${quoteMssql(schema)}')`);
       if (opts.dropExisting) {
-        await pool.request().query(`IF OBJECT_ID('${schema}.${resource.name}', 'U') IS NOT NULL DROP TABLE ${table}`);
+        await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NOT NULL DROP TABLE ${table}`);
       }
       if (opts.includeSchema && opts.columns?.length) {
         const cols = opts.columns
-          .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'mssql')}`)
+          .map((c) => `${quoteMssql(c.name)} ${c.type || inferSqlType(null, 'mssql')}`)
           .join(', ');
-        await pool.request().query(`IF OBJECT_ID('${schema}.${resource.name}', 'U') IS NULL CREATE TABLE ${table} (${cols})`);
+        await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NULL CREATE TABLE ${table} (${cols})`);
       }
     } finally {
       await pool.close();
@@ -132,21 +237,48 @@ export const mssqlAdapter: DbAdapter = {
   async writeRows(cfg, resource, rows, opts?: WriteOpts) {
     if (!rows.length) return { rowsWritten: 0 };
     const pool = await sql.connect(poolConfig(cfg));
-    const table = `${quoteIdent(resource.schema ?? 'dbo')}.${quoteIdent(resource.name)}`;
     try {
       throwIfAborted(opts?.signal);
-      const keys = Object.keys(rows[0]);
-      const colList = keys.map((k) => quoteIdent(k)).join(', ');
-      for (const row of rows) {
-        throwIfAborted(opts?.signal);
-        const req = pool.request();
-        keys.forEach((k, i) => req.input(`p${i}`, serialize(row[k])));
-        const placeholders = keys.map((_, i) => `@p${i}`).join(', ');
-        await req.query(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
-      }
+      await insertMssqlBatch(pool, tableSql(resource), rows, opts?.signal);
       return { rowsWritten: rows.length };
     } finally {
       await pool.close();
+    }
+  },
+
+  async beginLoad(cfg, resource, opts: LoadOpts) {
+    const pool = await sql.connect(poolConfig(cfg));
+    const table = tableSql(resource);
+    try {
+      if (opts.disableFk) {
+        await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+      }
+      await pool.request().query('BEGIN TRANSACTION');
+      let finished = false;
+      const session: LoadSession = {
+        method: 'batched INSERT',
+        async writeBatch(rows) {
+          throwIfAborted(opts.signal);
+          await insertMssqlBatch(pool, table, rows, opts.signal);
+          return { rowsWritten: rows.length };
+        },
+        async finish() {
+          if (finished) return;
+          finished = true;
+          await pool.request().query('COMMIT');
+          await pool.close();
+        },
+        async abort() {
+          if (finished) return;
+          finished = true;
+          await pool.request().query('ROLLBACK').catch(() => undefined);
+          await pool.close().catch(() => undefined);
+        },
+      };
+      return session;
+    } catch (error) {
+      await pool.close().catch(() => undefined);
+      throw error;
     }
   },
 

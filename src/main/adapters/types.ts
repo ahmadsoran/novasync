@@ -24,11 +24,33 @@ export type WriteOpts = {
 };
 
 /**
- * Options for same-engine native clone (SHOW CREATE TABLE + batched INSERT).
+ * Options for a long-lived bulk-load session on the target.
+ *
+ * @property signal - Abort signal for cancel.
+ * @property disableFk - Session-disable foreign key checks on the destination.
+ * @property columns - Column order for COPY / LOAD DATA when already known.
+ */
+export type LoadOpts = WriteOpts & {
+  columns?: ColumnOrField[];
+};
+
+/**
+ * One open target connection used to ingest many batches without reconnecting.
+ */
+export type LoadSession = {
+  /** Human-readable path shown in the sync terminal (`COPY`, `LOAD DATA`, …). */
+  method: string;
+  writeBatch(rows: Record<string, unknown>[]): Promise<WriteStats>;
+  finish(): Promise<void>;
+  abort(): Promise<void>;
+};
+
+/**
+ * Options for same-engine native clone (native DDL + bulk load).
  *
  * @property dropExisting - Drop the destination table before recreating it.
  * @property disableFk - Session-disable foreign key checks on the destination.
- * @property includeSchema - Recreate table DDL from SHOW CREATE TABLE.
+ * @property includeSchema - Recreate table DDL from the source engine.
  * @property signal - Abort signal for cancel.
  * @property onProgress - Called after each inserted batch with copied/total row counts.
  */
@@ -64,6 +86,20 @@ export interface DbAdapter {
     opts?: WriteOpts,
   ): Promise<WriteStats>;
   /**
+   * Opens one target connection for the whole table so bulk COPY / LOAD DATA /
+   * INSERT can reuse a transaction instead of reconnecting every batch.
+   *
+   * @param cfg - Target connection config.
+   * @param resource - Destination table.
+   * @param opts - Abort, FK, and optional column list.
+   * @returns Session whose `finish` commits and whose `abort` rolls back.
+   */
+  beginLoad?(
+    cfg: ConnectionConfig,
+    resource: SyncResource,
+    opts: LoadOpts,
+  ): Promise<LoadSession>;
+  /**
    * Wipes the destination store once per job (Redis FLUSHDB, etc.).
    * Called before resource copies when the user turns on Clear data.
    *
@@ -74,17 +110,6 @@ export interface DbAdapter {
   clearData?(cfg: ConnectionConfig): Promise<void>;
   /**
    * Same-engine native clone. Copies DDL + rows without the JSON mapper.
-   * Used for MySQL→MySQL so CREATE TABLE comes from SHOW CREATE TABLE.
-   *
-   * @param sourceCfg - Source connection config.
-   * @param targetCfg - Target connection config.
-   * @param resource - Table to clone.
-   * @param opts - Drop/FK/schema flags plus abort + progress.
-   * @returns Rows written to the target.
-   */
-  /**
-   * Same-engine native clone. Copies DDL + rows without the JSON mapper.
-   * Used for MySQL→MySQL so CREATE TABLE comes from SHOW CREATE TABLE.
    *
    * @param sourceCfg - Source connection config.
    * @param targetCfg - Target connection config.
@@ -124,10 +149,19 @@ export interface DbAdapter {
  */
 export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    const err = new Error('Sync cancelled');
-    err.name = 'AbortError';
-    throw err;
+    throw abortError();
   }
+}
+
+/**
+ * Builds a named abort error for cancelled sync jobs.
+ *
+ * @returns Error with `name` set to `AbortError`.
+ */
+export function abortError(): Error {
+  const err = new Error('Sync cancelled');
+  err.name = 'AbortError';
+  return err;
 }
 
 /**

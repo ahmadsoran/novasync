@@ -13,12 +13,11 @@ import { redactUri } from '@shared/engines';
 import { assertDatabaseName, makeConnectionId, replaceUriDatabase } from '@shared/uri';
 import { getAdapter } from '../adapters/registry';
 import { toConfig, withDatabase } from '../adapters/config';
-import type { DbAdapter } from '../adapters/types';
+import { abortError, type DbAdapter, type LoadSession, type WriteOpts } from '../adapters/types';
 import { loadConnections, saveConnections } from '../store/connections';
 import { copySecrets } from '../store/secrets';
 import { columnsFromRows, isSqlEngine, mapRow } from './mapper';
-
-const BATCH = 200;
+import { prependRows, runCopyPipeline, WRITE_BATCH } from './pipeline';
 
 let active: AbortController | null = null;
 
@@ -109,7 +108,7 @@ export async function runSync(
       log('! existing target objects will be dropped and recreated', 'warn');
     }
     if (source.engine === target.engine && srcAdapter.cloneResource) {
-      log('→ same engine — native DDL (SHOW CREATE TABLE) + batched INSERT', 'muted');
+      log('→ same engine — native DDL + bulk load (COPY / LOAD DATA / streamed INSERT)', 'muted');
     } else if (source.engine !== target.engine) {
       log(`! heterogeneous sync — rows pass through a JSON mapper`, 'warn');
     }
@@ -155,6 +154,7 @@ export async function runSync(
           index: i,
           total,
           job,
+          log,
         });
         rowsCopied += copied;
         resourcesSynced += 1;
@@ -235,6 +235,7 @@ type SyncOneArgs = {
   index: number;
   total: number;
   job: JobProgress;
+  log: (text: string, tone?: TermLine['tone']) => void;
 };
 
 /**
@@ -294,8 +295,9 @@ function sendJobProgress(
 }
 
 /**
- * Syncs a single table/collection. Same-engine MySQL uses SHOW CREATE TABLE
- * (same algorithm as the snb-sync Go CLI). Other pairs use the JSON row mapper.
+ * Syncs a single table/collection. Same-engine adapters with `cloneResource`
+ * use native DDL + bulk load. Other pairs stream through the JSON mapper into
+ * a bounded producer-consumer pipeline.
  *
  * @param args - Adapters, configs, resource, and progress context.
  * @returns Number of rows copied for this resource.
@@ -315,6 +317,7 @@ async function syncOneResource(args: SyncOneArgs): Promise<number> {
     index,
     total,
     job,
+    log,
   } = args;
 
   /**
@@ -348,63 +351,91 @@ async function syncOneResource(args: SyncOneArgs): Promise<number> {
     }
   }
 
-  const sample: Record<string, unknown>[] = [];
-  const pending: Record<string, unknown>[] = [];
-  let copied = 0;
+  const sqlTarget = isSqlEngine(tgtAdapter.id);
+  const writeOpts: WriteOpts = { signal, disableFk: options.disableFk };
+  const mapped = mapSourceRows(srcAdapter.streamRows(srcCfg, resource, { signal }), sqlTarget);
 
-  const flush = async () => {
-    if (!pending.length) return;
-    await tgtAdapter.writeRows(tgtCfg, resource, pending.splice(0, pending.length), {
+  let source: AsyncIterable<Record<string, unknown>> = mapped;
+  const haveSchema = Boolean(columns && columns.length);
+
+  if (!haveSchema && options.includeSchema) {
+    const iterator = mapped[Symbol.asyncIterator]();
+    const sample: Record<string, unknown>[] = [];
+    while (sample.length < 20) {
+      const next = await iterator.next();
+      if (next.done) break;
+      sample.push(next.value);
+    }
+    columns = sample.length ? columnsFromRows(sample, tgtAdapter.id) : [];
+    source = prependRows(sample, iterator);
+  }
+
+  await tgtAdapter.prepareTarget(tgtCfg, resource, {
+    dropExisting: options.dropExisting,
+    disableFk: options.disableFk,
+    includeSchema: options.includeSchema,
+    columns: columns ?? [],
+  });
+
+  const session: LoadSession = tgtAdapter.beginLoad
+    ? await tgtAdapter.beginLoad(tgtCfg, resource, { ...writeOpts, columns })
+    : writeRowsSession(tgtAdapter, tgtCfg, resource, writeOpts);
+  log(`        → ${session.method}`, 'muted');
+
+  try {
+    const copied = await runCopyPipeline({
+      source,
+      writeBatch: (rows) => session.writeBatch(rows),
+      onProgress: (n) => reportProgress(n, resource.rows),
       signal,
-      disableFk: options.disableFk,
+      batchSize: WRITE_BATCH,
     });
-  };
-
-  let prepared = false;
-  for await (const row of srcAdapter.streamRows(srcCfg, resource, { signal })) {
-    if (signal.aborted) throw abortError();
-    const mapped = mapRow(row, isSqlEngine(tgtAdapter.id));
-    if (sample.length < 20) sample.push(mapped);
-    if (!prepared) {
-      const inferred =
-        columns && columns.length ? columns : columnsFromRows(sample.length ? sample : [mapped], tgtAdapter.id);
-      await tgtAdapter.prepareTarget(tgtCfg, resource, {
-        dropExisting: options.dropExisting,
-        disableFk: options.disableFk,
-        includeSchema: options.includeSchema,
-        columns: inferred,
-      });
-      prepared = true;
-    }
-    pending.push(mapped);
-    copied += 1;
-    if (pending.length >= BATCH) {
-      await flush();
-      reportProgress(copied, resource.rows);
-    }
+    await session.finish();
+    reportProgress(copied, resource.rows);
+    return copied;
+  } catch (error) {
+    await session.abort().catch(() => undefined);
+    throw error;
   }
-  if (!prepared) {
-    await tgtAdapter.prepareTarget(tgtCfg, resource, {
-      dropExisting: options.dropExisting,
-      disableFk: options.disableFk,
-      includeSchema: options.includeSchema,
-      columns: columns ?? [],
-    });
-  }
-  await flush();
-  reportProgress(copied, resource.rows);
-  return copied;
 }
 
 /**
- * Builds a named abort error.
+ * Maps source rows through the JSON mapper as they stream in.
  *
- * @returns AbortError instance.
+ * @param rows - Source adapter row stream.
+ * @param sqlTarget - Whether nested objects must flatten for SQL columns.
+ * @returns Mapped row iterable.
  */
-function abortError(): Error {
-  const err = new Error('Sync cancelled');
-  err.name = 'AbortError';
-  return err;
+async function* mapSourceRows(
+  rows: AsyncIterable<Record<string, unknown>>,
+  sqlTarget: boolean,
+): AsyncGenerator<Record<string, unknown>> {
+  for await (const row of rows) {
+    yield mapRow(row, sqlTarget);
+  }
+}
+
+/**
+ * Fallback load session that reconnects per batch via `writeRows`.
+ *
+ * @param adapter - Target adapter without `beginLoad`.
+ * @param cfg - Target config.
+ * @param resource - Destination object.
+ * @param opts - Write options.
+ * @returns Session wrapping `writeRows`.
+ */
+function writeRowsSession(
+  adapter: DbAdapter,
+  cfg: ConnectionConfig,
+  resource: SyncResource,
+  opts: WriteOpts,
+): LoadSession {
+  return {
+    method: 'batched INSERT',
+    writeBatch: (rows) => adapter.writeRows(cfg, resource, rows, opts),
+    finish: async () => undefined,
+    abort: async () => undefined,
+  };
 }
 
 /**

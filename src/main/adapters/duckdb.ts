@@ -1,6 +1,17 @@
 import { promisify } from 'node:util';
 import type { ConnectionConfig } from '@shared/types';
-import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+import {
+  inferSqlType,
+  quoteIdent,
+  throwIfAborted,
+  toJsonValue,
+  type DbAdapter,
+  type LoadOpts,
+  type LoadSession,
+  type PrepareOpts,
+  type StreamOpts,
+  type WriteOpts,
+} from './types';
 
 type DuckDbModule = typeof import('duckdb');
 
@@ -55,6 +66,36 @@ function open(cfg: ConnectionConfig): {
   const run = promisify(conn.run.bind(conn)) as (sql: string, ...params: unknown[]) => Promise<void>;
   const close = promisify(db.close.bind(db)) as () => Promise<void>;
   return { db, all, run, close };
+}
+
+type DuckHandle = ReturnType<typeof open>;
+
+/**
+ * Multi-row INSERT on an open DuckDB connection.
+ *
+ * @param run - Promisified run helper.
+ * @param table - Quoted table identifier.
+ * @param rows - Batch to insert.
+ * @param signal - Optional abort signal.
+ */
+async function insertDuckBatch(
+  run: DuckHandle['run'],
+  table: string,
+  rows: Record<string, unknown>[],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!rows.length) return;
+  const keys = Object.keys(rows[0]);
+  const colList = keys.map((k) => quoteIdent(k)).join(', ');
+  const rowPh = `(${keys.map(() => '?').join(', ')})`;
+  const chunkSize = Math.max(1, Math.floor(500 / Math.max(keys.length, 1)));
+  for (let offset = 0; offset < rows.length; offset += chunkSize) {
+    throwIfAborted(signal);
+    const chunk = rows.slice(offset, offset + chunkSize);
+    const placeholders = chunk.map(() => rowPh).join(', ');
+    const values = chunk.flatMap((row) => keys.map((k) => serialize(row[k])));
+    await run(`INSERT INTO ${table} (${colList}) VALUES ${placeholders}`, ...values);
+  }
 }
 
 /**
@@ -159,19 +200,43 @@ export const duckdbAdapter: DbAdapter = {
     const table = `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
     try {
       throwIfAborted(opts?.signal);
-      const keys = Object.keys(rows[0]);
-      const colList = keys.map((k) => quoteIdent(k)).join(', ');
-      const placeholders = keys.map(() => '?').join(', ');
-      for (const row of rows) {
-        throwIfAborted(opts?.signal);
-        await run(
-          `INSERT INTO ${table} (${colList}) VALUES (${placeholders})`,
-          ...keys.map((k) => serialize(row[k])),
-        );
-      }
+      await insertDuckBatch(run, table, rows, opts?.signal);
       return { rowsWritten: rows.length };
     } finally {
       await close();
+    }
+  },
+
+  async beginLoad(cfg, resource, opts: LoadOpts) {
+    const handle = open(cfg);
+    const table = `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
+    try {
+      await handle.run('BEGIN TRANSACTION');
+      let finished = false;
+      const session: LoadSession = {
+        method: 'batched INSERT',
+        async writeBatch(rows) {
+          throwIfAborted(opts.signal);
+          await insertDuckBatch(handle.run, table, rows, opts.signal);
+          return { rowsWritten: rows.length };
+        },
+        async finish() {
+          if (finished) return;
+          finished = true;
+          await handle.run('COMMIT');
+          await handle.close();
+        },
+        async abort() {
+          if (finished) return;
+          finished = true;
+          await handle.run('ROLLBACK').catch(() => undefined);
+          await handle.close().catch(() => undefined);
+        },
+      };
+      return session;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
     }
   },
 };

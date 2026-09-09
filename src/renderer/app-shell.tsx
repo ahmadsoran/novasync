@@ -4,7 +4,8 @@ import { AppSidebar } from '@/components/app-sidebar';
 import { WelcomeView } from '@/components/welcome-view';
 import { AddConnectionView } from '@/components/add-connection-view';
 import { ConnectionDetailView } from '@/components/connection-detail-view';
-import { SyncView } from '@/components/sync-view';
+import { SyncView, type SyncJobSnapshot } from '@/components/sync-view';
+import { cn } from '@/lib/utils';
 import type { Connection, ConnectionFolder, ConnectionInput, ConnectionKind } from '@shared/types';
 import {
   engineHasServerCatalog,
@@ -21,11 +22,14 @@ type View =
 
 /**
  * Root desktop shell: sidebar plus the active main view.
+ * A running sync stays mounted (hidden) so the title-bar chip can jump back.
  */
 export function App() {
   const [connections, setConnections] = useState<Connection[]>([]);
   const [folders, setFolders] = useState<ConnectionFolder[]>([]);
   const [view, setView] = useState<View>({ kind: 'welcome' });
+  const [syncJob, setSyncJob] = useState<SyncJobSnapshot | null>(null);
+  const [syncReturnSourceId, setSyncReturnSourceId] = useState<string | undefined>();
 
   const refresh = useCallback(async () => {
     const [list, folderList] = await Promise.all([
@@ -45,10 +49,17 @@ export function App() {
 
   /**
    * Opens the sync page, optionally preselecting a cloud source.
+   * If a job is already running or waiting to be dismissed, returns to that
+   * same instance instead of remounting the form.
    *
    * @param sourceId - Connection id to preselect as source.
    */
   function openSync(sourceId?: string) {
+    if (syncJob) {
+      setView({ kind: 'sync', sourceId: syncReturnSourceId });
+      return;
+    }
+    setSyncReturnSourceId(sourceId);
     setView({ kind: 'sync', sourceId });
   }
 
@@ -190,15 +201,24 @@ export function App() {
           ? `${active.database || active.name}`
           : 'ready';
 
+  const jobActive = syncJob !== null;
+  const showSyncView = view.kind === 'sync' || jobActive;
+
   return (
     <div className="flex h-screen w-full flex-col overflow-hidden bg-background text-foreground">
-      <TitleBar subtitle={subtitle} />
+      <TitleBar
+        subtitle={subtitle}
+        job={syncJob}
+        syncActive={view.kind === 'sync'}
+        onOpenSync={() => openSync()}
+      />
       <div className="flex min-h-0 flex-1">
         <AppSidebar
           connections={connections}
           folders={folders}
           activeId={activeId}
           syncActive={view.kind === 'sync'}
+          syncRunning={syncJob?.phase === 'running'}
           onSelect={(id) => setView({ kind: 'detail', id })}
           onAdd={() => setView({ kind: 'add' })}
           onSync={() => openSync()}
@@ -207,29 +227,37 @@ export function App() {
           onDeleteFolder={deleteFolder}
           onMoveConnection={moveConnection}
         />
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
-          {view.kind === 'add' ? (
-            <AddConnectionView onCancel={() => setView({ kind: 'welcome' })} onSave={addConnection} />
-          ) : view.kind === 'sync' ? (
-            <SyncView
-              connections={connections}
-              initialSourceId={view.sourceId}
-              onClose={closeSync}
-              onRefresh={refresh}
-            />
-          ) : active ? (
-            <ConnectionDetailView
-              connection={active}
-              onSync={(id) => openSync(id)}
-              onRefresh={refresh}
-              onDeleted={async () => {
-                await refresh();
-                setView({ kind: 'welcome' });
-              }}
-            />
-          ) : (
-            <WelcomeView onAdd={() => setView({ kind: 'add' })} onSync={() => openSync()} />
-          )}
+        <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+          {showSyncView ? (
+            <div className={cn('h-full min-h-0', view.kind !== 'sync' && 'hidden')}>
+              <SyncView
+                connections={connections}
+                initialSourceId={view.kind === 'sync' ? view.sourceId : syncReturnSourceId}
+                onClose={closeSync}
+                onRefresh={refresh}
+                onJobChange={setSyncJob}
+              />
+            </div>
+          ) : null}
+          {view.kind !== 'sync' ? (
+            <div className="h-full min-h-0">
+              {view.kind === 'add' ? (
+                <AddConnectionView onCancel={() => setView({ kind: 'welcome' })} onSave={addConnection} />
+              ) : active ? (
+                <ConnectionDetailView
+                  connection={active}
+                  onSync={(id) => openSync(id)}
+                  onRefresh={refresh}
+                  onDeleted={async () => {
+                    await refresh();
+                    setView({ kind: 'welcome' });
+                  }}
+                />
+              ) : (
+                <WelcomeView onAdd={() => setView({ kind: 'add' })} onSync={() => openSync()} />
+              )}
+            </div>
+          ) : null}
         </main>
       </div>
     </div>

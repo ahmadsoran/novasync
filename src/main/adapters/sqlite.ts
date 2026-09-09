@@ -1,6 +1,17 @@
 import type BetterSqlite3 from 'better-sqlite3';
 import type { ConnectionConfig } from '@shared/types';
-import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+import {
+  inferSqlType,
+  quoteIdent,
+  throwIfAborted,
+  toJsonValue,
+  type DbAdapter,
+  type LoadOpts,
+  type LoadSession,
+  type PrepareOpts,
+  type StreamOpts,
+  type WriteOpts,
+} from './types';
 
 type SqliteCtor = typeof import('better-sqlite3');
 
@@ -134,27 +145,142 @@ export const sqliteAdapter: DbAdapter = {
   async writeRows(cfg, resource, rows, opts?: WriteOpts) {
     if (!rows.length) return { rowsWritten: 0 };
     const db = openDb(cfg);
-    const table = quoteIdent(resource.name);
     try {
       throwIfAborted(opts?.signal);
       if (opts?.disableFk) db.pragma('foreign_keys = OFF');
-      const keys = Object.keys(rows[0]);
-      const colList = keys.map((k) => quoteIdent(k)).join(', ');
-      const placeholders = keys.map(() => '?').join(', ');
-      const stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
-      const tx = db.transaction((batch: Record<string, unknown>[]) => {
-        for (const row of batch) {
-          throwIfAborted(opts?.signal);
-          stmt.run(keys.map((k) => serialize(row[k])));
-        }
-      });
-      tx(rows);
+      insertSqliteBatch(db, resource.name, rows, opts?.signal);
       return { rowsWritten: rows.length };
     } finally {
       db.close();
     }
   },
+
+  async beginLoad(cfg, resource, opts: LoadOpts) {
+    const db = openDb(cfg);
+    try {
+      const previousSync = String(db.pragma('synchronous', { simple: true }) ?? '2');
+      db.pragma('journal_mode = WAL');
+      db.pragma('synchronous = OFF');
+      if (opts.disableFk) db.pragma('foreign_keys = OFF');
+      db.exec('BEGIN');
+      const restore = suspendSqliteIndexes(db, resource.name);
+      let stmt: BetterSqlite3.Statement | undefined;
+      let keys: string[] | undefined = opts.columns?.map((c) => c.name).filter(Boolean);
+      let finished = false;
+
+      const session: LoadSession = {
+        method: 'SQLite transaction',
+        async writeBatch(rows) {
+          throwIfAborted(opts.signal);
+          if (!rows.length) return { rowsWritten: 0 };
+          if (!keys?.length) keys = Object.keys(rows[0]);
+          if (!stmt) {
+            const table = quoteIdent(resource.name);
+            const colList = keys.map((k) => quoteIdent(k)).join(', ');
+            const placeholders = keys.map(() => '?').join(', ');
+            stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
+          }
+          for (const row of rows) {
+            throwIfAborted(opts.signal);
+            stmt.run(keys.map((k) => serialize(row[k])));
+          }
+          return { rowsWritten: rows.length };
+        },
+        async finish() {
+          if (finished) return;
+          finished = true;
+          db.exec('COMMIT');
+          restoreSqliteIndexes(db, restore);
+          db.pragma(`synchronous = ${previousSync}`);
+          db.close();
+        },
+        async abort() {
+          if (finished) return;
+          finished = true;
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // Already closed or no transaction.
+          }
+          try {
+            db.close();
+          } catch {
+            // Ignore.
+          }
+        },
+      };
+      return session;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  },
 };
+
+/**
+ * Inserts a batch inside one better-sqlite3 transaction (fallback path).
+ *
+ * @param db - Open database.
+ * @param tableName - Unquoted table name.
+ * @param rows - Rows to insert.
+ * @param signal - Optional abort signal.
+ */
+function insertSqliteBatch(
+  db: BetterSqlite3.Database,
+  tableName: string,
+  rows: Record<string, unknown>[],
+  signal?: AbortSignal,
+): void {
+  const keys = Object.keys(rows[0]);
+  const table = quoteIdent(tableName);
+  const colList = keys.map((k) => quoteIdent(k)).join(', ');
+  const placeholders = keys.map(() => '?').join(', ');
+  const stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
+  const tx = db.transaction((batch: Record<string, unknown>[]) => {
+    for (const row of batch) {
+      throwIfAborted(signal);
+      stmt.run(keys.map((k) => serialize(row[k])));
+    }
+  });
+  tx(rows);
+}
+
+/**
+ * Drops user-created secondary indexes so the load is not updating them per row.
+ *
+ * @param db - Open database.
+ * @param tableName - Unquoted table name.
+ * @returns CREATE INDEX SQL to run after COMMIT.
+ */
+function suspendSqliteIndexes(db: BetterSqlite3.Database, tableName: string): string[] {
+  const indexes = db
+    .prepare(
+      `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`,
+    )
+    .all(tableName) as Array<{ name: string; sql: string }>;
+  const restore: string[] = [];
+  for (const idx of indexes) {
+    restore.push(idx.sql);
+    db.exec(`DROP INDEX IF EXISTS ${quoteIdent(idx.name)}`);
+  }
+  return restore;
+}
+
+/**
+ * Recreates dropped SQLite indexes.
+ *
+ * @param db - Open database.
+ * @param statements - CREATE INDEX SQL from sqlite_master.
+ */
+function restoreSqliteIndexes(db: BetterSqlite3.Database, statements: string[]): void {
+  for (const sql of statements) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Duplicate index after a partial drop is harmless.
+    }
+  }
+}
 
 /**
  * Converts JSON-mapped values for better-sqlite3.
