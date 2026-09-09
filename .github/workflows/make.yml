@@ -7,6 +7,10 @@ on:
 
 jobs:
   make:
+    # NSIS/electron-builder creates a GitHub publisher while writing update
+    # metadata. That needs GH_TOKEN even when the release job does the upload.
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +32,11 @@ jobs:
           cache: yarn
       - run: yarn install --frozen-lockfile
       - run: node scripts/generate-branding.js
+      # Builtin Actions token. Not in env unless we pass it. electron-builder
+      # looks for GH_TOKEN and fails Windows NSIS without it.
       - run: yarn ${{ matrix.script }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/upload-artifact@v4
         with:
           name: novasync-${{ matrix.os }}
