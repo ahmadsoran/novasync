@@ -20,13 +20,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Yarn classic is on the runner. Cache from yarn.lock, not npm —
+      # there is no package-lock.json, and npm ci would fail.
       - uses: actions/setup-node@v4
         with:
-          node-version: latest
-          cache: npm
-      - run: npm ci
+          node-version: 22
+          cache: yarn
+      - run: yarn install --frozen-lockfile
       - run: node scripts/generate-branding.js
-      - run: npm run ${{ matrix.script }}
+      - run: yarn ${{ matrix.script }}
       - uses: actions/upload-artifact@v4
         with:
           name: novasync-${{ matrix.os }}
