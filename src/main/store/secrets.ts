@@ -77,7 +77,8 @@ function decrypt(value: string): string {
  * @param userDataPath - Electron userData path.
  * @param connectionId - Saved connection id.
  * @param kind - Secret kind (`password` or `apiKey`).
- * @param value - Plaintext value; empty values delete the secret.
+ * @param value - Plaintext value; omit (`undefined`) to leave the stored secret
+ *   unchanged. An empty string deletes it.
  */
 export function setSecret(
   userDataPath: string,
@@ -85,6 +86,9 @@ export function setSecret(
   kind: 'password' | 'apiKey' | 'accessKeyId' | 'secretAccessKey',
   value: string | undefined,
 ): void {
+  if (value === undefined) {
+    return;
+  }
   const key = `${connectionId}:${kind}`;
   const data = readSecrets(userDataPath);
   if (!value) {
@@ -134,4 +138,21 @@ export function deleteSecrets(userDataPath: string, connectionId: string): void 
     }
   }
   writeSecrets(userDataPath, data);
+}
+
+const SECRET_KINDS = ['password', 'apiKey', 'accessKeyId', 'secretAccessKey'] as const;
+
+/**
+ * Copies every stored secret from one connection id onto another.
+ * Used when cloning a database or expanding a server into per-catalog connections.
+ *
+ * @param userDataPath - Electron userData path.
+ * @param fromId - Source connection id.
+ * @param toId - Destination connection id.
+ */
+export function copySecrets(userDataPath: string, fromId: string, toId: string): void {
+  for (const kind of SECRET_KINDS) {
+    const value = getSecret(userDataPath, fromId, kind);
+    if (value) setSecret(userDataPath, toId, kind, value);
+  }
 }

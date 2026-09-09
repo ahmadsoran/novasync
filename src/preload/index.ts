@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ElectronAPI } from '@shared/ipc';
 import type {
+  ConnectionFolder,
   ConnectionInput,
   OpenFileFilter,
   SyncDone,
@@ -29,6 +30,13 @@ const api: ElectronAPI = {
     test: (input: ConnectionInput) => ipcRenderer.invoke('connections:test', input),
     introspect: (id: string) => ipcRenderer.invoke('connections:introspect', id),
     clearData: (id: string) => ipcRenderer.invoke('connections:clearData', id),
+    listDatabases: (input: ConnectionInput) =>
+      ipcRenderer.invoke('connections:listDatabases', input),
+  },
+  folders: {
+    list: () => ipcRenderer.invoke('folders:list'),
+    save: (folder: ConnectionFolder) => ipcRenderer.invoke('folders:save', folder),
+    delete: (id: string) => ipcRenderer.invoke('folders:delete', id),
   },
   sync: {
     start: (options: SyncJobOptions) => ipcRenderer.invoke('sync:start', options),

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { CheckCircle2Icon } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
+import { compactRows } from '@/lib/format';
 import type { TermLine, TermTone } from '@shared/types';
 
 const toneClass: Record<TermTone, string> = {
@@ -16,23 +17,41 @@ const toneClass: Record<TermTone, string> = {
 /**
  * Live sync log viewer. When `live` is true, every line is shown immediately
  * as the main process streams IPC events (no fake typewriter delay).
+ * The bar tracks rows copied vs remaining, not success log lines.
  *
  * @param lines - Log lines received so far.
  * @param live - Skip the mock typewriter.
  * @param running - Whether the job is still in flight.
+ * @param percent - Overall copy percent (0–99 while running).
+ * @param rowsCopied - Rows written to the local target so far.
+ * @param rowsTotal - Expected rows for the whole job.
+ * @param remaining - Rows still left to copy.
+ * @param resource - Table/collection currently transferring.
  */
 export function SyncTerminal({
   lines,
   live = false,
   running = false,
+  percent,
+  rowsCopied,
+  rowsTotal,
+  remaining,
+  resource,
 }: {
   lines: TermLine[];
   live?: boolean;
   running?: boolean;
+  percent?: number;
+  rowsCopied?: number;
+  rowsTotal?: number;
+  remaining?: number;
+  resource?: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const isRunning = live ? running : false;
-  const progress = lines.length ? Math.min(100, lines.filter((l) => l.tone === 'success').length * 8) : 0;
+  // Cap at 99% until the job actually finishes so leftover tables cannot sit under a full bar.
+  const barWidth = isRunning ? Math.min(99, Math.max(0, percent ?? 0)) : 100;
+  const hasTotals = typeof rowsTotal === 'number' && rowsTotal > 0;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -47,11 +66,15 @@ export function SyncTerminal({
           <span className="size-2.5 rounded-full bg-[#febc2e]" />
           <span className="size-2.5 rounded-full bg-[#28c840]" />
         </div>
-        <span className="ml-1 flex-1 truncate font-mono text-xs text-terminal-muted">novasync-sync — zsh</span>
+        <span className="ml-1 min-w-0 flex-1 truncate font-mono text-xs text-terminal-muted">
+          {isRunning && resource ? resource : 'novasync-sync — zsh'}
+        </span>
         {isRunning ? (
-          <span className="flex items-center gap-1.5 font-mono text-xs text-terminal-muted">
+          <span className="flex shrink-0 items-center gap-1.5 font-mono text-xs text-terminal-muted">
             <Spinner className="size-3 text-primary" />
-            running
+            {hasTotals
+              ? `${compactRows(rowsCopied ?? 0)}/${compactRows(rowsTotal)} · ${compactRows(remaining ?? 0)} left`
+              : 'running'}
           </span>
         ) : (
           <span className="flex items-center gap-1.5 font-mono text-xs text-success">
@@ -62,7 +85,7 @@ export function SyncTerminal({
       </div>
 
       <div className="h-0.5 w-full shrink-0 bg-white/5">
-        <div className="h-full bg-primary transition-all duration-200" style={{ width: `${isRunning ? Math.max(progress, 8) : 100}%` }} />
+        <div className="h-full bg-primary transition-all duration-200" style={{ width: `${barWidth}%` }} />
       </div>
 
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed">

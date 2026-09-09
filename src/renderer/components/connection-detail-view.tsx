@@ -1,4 +1,6 @@
 import {
+  CheckIcon,
+  CopyIcon,
   EraserIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
@@ -9,6 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { ENGINE_LABELS, getEngineMeta, redactUri } from '@shared/engines';
+import { parseConnectionUri, redactStoredUri } from '@shared/uri';
 import { formatRows } from '@/lib/format';
 import { KindGlyph, statusLabel, StatusDot } from '@/components/db-visuals';
 import type { Connection } from '@shared/types';
@@ -32,6 +35,47 @@ function Meta({ label, value }: { label: string; value: string }) {
 }
 
 /**
+ * Builds display fields from stored discrete values, falling back to a parsed URI.
+ *
+ * @param connection - Saved connection.
+ * @returns Host, port, database, and a redacted connection string.
+ */
+function displayFields(connection: Connection): {
+  host: string;
+  port: string;
+  database: string;
+  uri: string;
+} {
+  const parsed = connection.uri
+    ? parseConnectionUri(connection.engine, connection.uri)
+    : null;
+  const meta = getEngineMeta(connection.engine);
+  const host = connection.host || parsed?.host || '';
+  const port = connection.port || parsed?.port || '';
+  const database = connection.database || parsed?.database || '';
+  if (connection.uri) {
+    return { host, port, database, uri: redactStoredUri(connection.uri) };
+  }
+  if (meta.usesFile) {
+    const file = connection.filePath || host || database;
+    return { host, port, database, uri: `${connection.engine}://${file}` };
+  }
+  return {
+    host,
+    port,
+    database,
+    uri: redactUri(
+      connection.engine,
+      connection.username || parsed?.username || '',
+      host,
+      port,
+      database,
+      connection.ssl,
+    ),
+  };
+}
+
+/**
  * Connection overview: URI, fields, introspected resources, refresh and delete.
  *
  * @param connection - Selected connection.
@@ -52,17 +96,24 @@ export function ConnectionDetailView({
 }) {
   const [busy, setBusy] = useState(false);
   const [clearError, setClearError] = useState('');
+  const [copied, setCopied] = useState(false);
   const meta = getEngineMeta(connection.engine);
   const canClearData =
     connection.kind === 'local' && connection.engine === 'redis';
-  const uri = redactUri(
-    connection.engine,
-    connection.username,
-    connection.host,
-    connection.port,
-    connection.database,
-    connection.ssl,
-  );
+  const fields = displayFields(connection);
+
+  /**
+   * Copies the redacted connection string to the clipboard.
+   */
+  async function copyUri() {
+    try {
+      await navigator.clipboard.writeText(fields.uri);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
+  }
 
   /**
    * Re-runs introspection against the live database.
@@ -119,8 +170,12 @@ export function ConnectionDetailView({
     }
   }
 
+  const filePath =
+    connection.filePath ||
+    (meta.usesFile ? fields.host || fields.database : '');
+
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto">
+    <div className='flex h-full min-h-0 flex-col overflow-y-auto'>
       <div className='flex items-start justify-between gap-4 border-b border-border p-5'>
         <div className='flex min-w-0 items-start gap-3'>
           <KindGlyph kind={connection.kind} className='size-10' />
@@ -137,9 +192,6 @@ export function ConnectionDetailView({
               <span>
                 {connection.provider ?? ENGINE_LABELS[connection.engine]}
               </span>
-              <span className='text-muted-foreground/40'>·</span>
-              <span>{ENGINE_LABELS[connection.engine]}</span>
-              <span className='text-muted-foreground/40'>·</span>
               <span className='inline-flex items-center gap-1.5'>
                 <StatusDot status={connection.status} />
                 {statusLabel(connection.status)}
@@ -183,83 +235,107 @@ export function ConnectionDetailView({
         </div>
       </div>
 
-      <div className="flex flex-col gap-6 p-5">
-          <div className='flex flex-col gap-2'>
-            <span className='font-mono text-[0.65rem] tracking-widest text-muted-foreground uppercase'>
-              Connection string
-            </span>
-            <div className='flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5'>
-              <code className='flex-1 truncate font-mono text-sm text-foreground'>
-                {uri}
-              </code>
-              {connection.ssl && (
-                <Badge variant='outline' className='gap-1 text-cloud'>
-                  <ShieldCheckIcon />
-                  SSL
-                </Badge>
-              )}
-            </div>
+      <div className='flex flex-col gap-6 p-5'>
+        <div className='flex flex-col gap-2'>
+          <span className='font-mono text-[0.65rem] tracking-widest text-muted-foreground uppercase'>
+            Connection string
+          </span>
+          <div className='flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2.5'>
+            <code className='flex-1 truncate font-mono text-sm text-foreground'>
+              {fields.uri || '—'}
+            </code>
+            <Button
+              type='button'
+              size='icon-sm'
+              variant='ghost'
+              onClick={() => void copyUri()}
+              aria-label='Copy connection string'>
+              {copied ? <CheckIcon /> : <CopyIcon />}
+            </Button>
+            {connection.ssl && (
+              <Badge variant='outline' className='gap-1 text-cloud'>
+                <ShieldCheckIcon />
+                SSL
+              </Badge>
+            )}
           </div>
+        </div>
 
-          <dl className='grid grid-cols-2 gap-4 rounded-lg border border-border bg-card p-4 sm:grid-cols-3'>
-            <Meta label='Host' value={connection.host || '—'} />
-            <Meta label='Port' value={connection.port || '—'} />
-            <Meta label='Database' value={connection.database || '—'} />
+        <dl className='grid grid-cols-2 gap-4 rounded-lg border border-border bg-card p-4 sm:grid-cols-3'>
+          {meta.usesFile ? (
+            <Meta label='File' value={filePath || '—'} />
+          ) : (
+            <Meta label='Host' value={fields.host || '—'} />
+          )}
+          {!meta.usesFile && <Meta label='Port' value={fields.port || '—'} />}
+          {meta.usesDatabase && (
+            <Meta label='Database' value={fields.database || '—'} />
+          )}
+          {meta.usesAuth && (
             <Meta label='Username' value={connection.username || '—'} />
-            <Meta label='Engine' value={ENGINE_LABELS[connection.engine]} />
+          )}
+          <Meta label='Engine' value={ENGINE_LABELS[connection.engine]} />
+          {(meta.usesHost || meta.usesUri) && (
             <Meta
               label='SSL'
               value={connection.ssl ? 'Required' : 'Disabled'}
             />
-          </dl>
+          )}
+          {connection.engine === 'redis' && (
+            <Meta label='Redis DB' value={String(connection.redisDb ?? 0)} />
+          )}
+          {connection.engine === 'mongodb' && connection.authDatabase && (
+            <Meta label='Auth database' value={connection.authDatabase} />
+          )}
+        </dl>
 
-          <div className='flex flex-col gap-2'>
-            <div className='flex items-center justify-between'>
-              <span className='flex items-center gap-2 text-sm font-medium'>
-                <Table2Icon className='size-4 text-muted-foreground' />
-                {meta.resourceLabel}
-                <span className='font-mono text-xs text-muted-foreground'>
-                  {connection.tables.length}
-                </span>
+        <div className='flex flex-col gap-2'>
+          <div className='flex items-center justify-between'>
+            <span className='flex items-center gap-2 text-sm font-medium'>
+              <Table2Icon className='size-4 text-muted-foreground' />
+              {meta.resourceLabel}
+              <span className='font-mono text-xs text-muted-foreground'>
+                {connection.tables.length}
               </span>
-            </div>
-
-            {connection.tables.length === 0 ? (
-              <div className='rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground'>
-                No {meta.resourceLabel.toLowerCase()} introspected yet. Click
-                Refresh to scan this database.
-              </div>
-            ) : (
-              <div className='rounded-lg border border-border'>
-                <div className='flex items-center gap-3 border-b border-border bg-muted/40 px-3 py-2 font-mono text-[0.65rem] tracking-wide text-muted-foreground uppercase'>
-                  <span className='flex-1'>Name</span>
-                  <span className='w-20 text-right'>Rows</span>
-                  <span className='w-20 text-right'>Size</span>
-                </div>
-                {connection.tables.map((t, i) => (
-                  <div key={`${t.schema ?? ''}.${t.name}`}>
-                    {i > 0 && <Separator />}
-                    <div className='flex items-center gap-3 px-3 py-2 text-sm'>
-                      <span className='flex flex-1 items-center gap-2 truncate'>
-                        {t.schema && (
-                          <span className='font-mono text-muted-foreground/60'>
-                            {t.schema}.
-                          </span>
-                        )}
-                        <span className='truncate font-mono'>{t.name}</span>
-                      </span>
-                      <span className='w-20 text-right font-mono text-muted-foreground'>
-                        {formatRows(t.rows ?? 0)}
-                      </span>
-                      <span className='w-20 text-right font-mono text-muted-foreground'>
-                        {t.sizeBytes ? formatSize(t.sizeBytes) : '—'}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            </span>
           </div>
+
+          {connection.tables.length === 0 ? (
+            <div className='rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground'>
+              No {meta.resourceLabel.toLowerCase()} introspected yet. Click
+              Refresh to scan this database.
+            </div>
+          ) : (
+            <div className='rounded-lg border border-border'>
+              <div className='flex items-center gap-3 border-b border-border bg-muted/40 px-3 py-2 font-mono text-[0.65rem] tracking-wide text-muted-foreground uppercase'>
+                <span className='flex-1'>Name</span>
+                <span className='w-20 text-right'>Rows</span>
+                <span className='w-20 text-right'>Size</span>
+              </div>
+              {connection.tables.map((t, i) => (
+                <div key={`${t.schema ?? ''}.${t.name}`}>
+                  {i > 0 && <Separator />}
+                  <div className='flex items-center gap-3 px-3 py-2 text-sm'>
+                    <span className='flex flex-1 items-center gap-2 truncate'>
+                      {t.schema && (
+                        <span className='font-mono text-muted-foreground/60'>
+                          {t.schema}.
+                        </span>
+                      )}
+                      <span className='truncate font-mono'>{t.name}</span>
+                    </span>
+                    <span className='w-20 text-right font-mono text-muted-foreground'>
+                      {formatRows(t.rows ?? 0)}
+                    </span>
+                    <span className='w-20 text-right font-mono text-muted-foreground'>
+                      {t.sizeBytes ? formatSize(t.sizeBytes) : '—'}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

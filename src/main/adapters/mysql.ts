@@ -1,6 +1,7 @@
 import mysql from 'mysql2/promise';
 import type { ColumnOrField, ConnectionConfig, SyncResource } from '@shared/types';
-import { hostOf, portOf } from './config';
+import { assertDatabaseName } from '@shared/uri';
+import { hostOf, portOf, withDatabase } from './config';
 import {
   inferSqlType,
   quoteIdent,
@@ -29,7 +30,7 @@ async function connect(cfg: ConnectionConfig): Promise<mysql.Connection> {
   return mysql.createConnection({
     host: hostOf(cfg),
     port: portOf(cfg, 3306),
-    database: cfg.database,
+    ...(cfg.database ? { database: cfg.database } : {}),
     user: cfg.username,
     password: cfg.password,
     ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
@@ -322,5 +323,28 @@ export const mysqlAdapter: DbAdapter = {
 
   async cloneResource(sourceCfg, targetCfg, resource, opts) {
     return cloneMysqlTable(sourceCfg, targetCfg, resource, opts);
+  },
+
+  async listDatabases(cfg) {
+    const conn = await connect(withDatabase(cfg, ''));
+    try {
+      const [rows] = await conn.query(`SHOW DATABASES`);
+      return (rows as Record<string, unknown>[]).map((row) => {
+        const value = row.Database ?? row.database ?? Object.values(row)[0];
+        return String(value ?? '');
+      }).filter(Boolean);
+    } finally {
+      await conn.end();
+    }
+  },
+
+  async ensureDatabase(cfg, name) {
+    const dbName = assertDatabaseName(name);
+    const conn = await connect(withDatabase(cfg, ''));
+    try {
+      await conn.query(`CREATE DATABASE IF NOT EXISTS ${q(dbName)}`);
+    } finally {
+      await conn.end();
+    }
   },
 };

@@ -20,6 +20,8 @@ module.exports = {
         '@shared': path.resolve(__dirname, 'src/shared'),
       },
     },
+    // Native addons cannot be bundled; forge.config.js copies better-sqlite3
+    // into the packaged app. DuckDB stays optional (lazy require, not copied).
     externals: {
       'better-sqlite3': 'commonjs better-sqlite3',
       duckdb: 'commonjs duckdb',

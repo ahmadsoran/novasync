@@ -82,12 +82,37 @@ export interface DbAdapter {
    * @param opts - Drop/FK/schema flags plus abort + progress.
    * @returns Rows written to the target.
    */
+  /**
+   * Same-engine native clone. Copies DDL + rows without the JSON mapper.
+   * Used for MySQL→MySQL so CREATE TABLE comes from SHOW CREATE TABLE.
+   *
+   * @param sourceCfg - Source connection config.
+   * @param targetCfg - Target connection config.
+   * @param resource - Table to clone.
+   * @param opts - Drop/FK/schema flags plus abort + progress.
+   * @returns Rows written to the target.
+   */
   cloneResource?(
     sourceCfg: ConnectionConfig,
     targetCfg: ConnectionConfig,
     resource: SyncResource,
     opts: CloneOpts,
   ): Promise<WriteStats>;
+  /**
+   * Lists catalog names on the server. Connects via a maintenance database
+   * when `cfg.database` is empty.
+   *
+   * @param cfg - Server connection (database name optional).
+   * @returns Database / catalog names (including system catalogs).
+   */
+  listDatabases?(cfg: ConnectionConfig): Promise<string[]>;
+  /**
+   * Creates a database on the server if it does not already exist.
+   *
+   * @param cfg - Server connection used to reach a maintenance catalog.
+   * @param name - Database name to create.
+   */
+  ensureDatabase?(cfg: ConnectionConfig, name: string): Promise<void>;
   close?(cfg: ConnectionConfig): Promise<void>;
 }
 

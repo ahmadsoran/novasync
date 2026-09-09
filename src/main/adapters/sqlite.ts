@@ -1,6 +1,31 @@
-import Database from 'better-sqlite3';
+import type BetterSqlite3 from 'better-sqlite3';
 import type { ConnectionConfig } from '@shared/types';
 import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+
+type SqliteCtor = typeof import('better-sqlite3');
+
+let sqliteCtor: SqliteCtor | undefined;
+
+/**
+ * Lazy-loads better-sqlite3 so a missing native addon does not crash the app
+ * at import time (webpack leaves this module as a runtime require).
+ *
+ * @returns The better-sqlite3 constructor.
+ * @throws When the native binding is missing or built for the wrong ABI.
+ */
+function loadSqlite(): SqliteCtor {
+  if (sqliteCtor) return sqliteCtor;
+  try {
+    // External native addon; packaged via forge packageAfterCopy, not webpack.
+    sqliteCtor = require('better-sqlite3') as SqliteCtor;
+    return sqliteCtor;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `SQLite native addon is unavailable in this Electron build. Rebuild better-sqlite3 for Electron. (${detail})`,
+    );
+  }
+}
 
 /**
  * Resolves the SQLite file path from config.
@@ -18,6 +43,18 @@ function fileOf(cfg: ConnectionConfig): string {
 }
 
 /**
+ * Opens a SQLite database with the native addon.
+ *
+ * @param cfg - Runtime connection config.
+ * @param options - better-sqlite3 open options.
+ * @returns Live database handle.
+ */
+function openDb(cfg: ConnectionConfig, options?: BetterSqlite3.Options): BetterSqlite3.Database {
+  const Database = loadSqlite();
+  return new Database(fileOf(cfg), options);
+}
+
+/**
  * SQLite adapter using better-sqlite3.
  */
 export const sqliteAdapter: DbAdapter = {
@@ -26,13 +63,13 @@ export const sqliteAdapter: DbAdapter = {
   family: 'sql',
 
   async test(cfg) {
-    const db = new Database(fileOf(cfg));
+    const db = openDb(cfg);
     db.prepare('SELECT 1').get();
     db.close();
   },
 
   async introspect(cfg) {
-    const db = new Database(fileOf(cfg));
+    const db = openDb(cfg);
     const tables = db
       .prepare(
         `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
@@ -52,7 +89,7 @@ export const sqliteAdapter: DbAdapter = {
   },
 
   async readSchema(cfg, resource) {
-    const db = new Database(fileOf(cfg), { readonly: true, fileMustExist: true });
+    const db = openDb(cfg, { readonly: true, fileMustExist: true });
     const cols = db.prepare(`PRAGMA table_info(${quoteIdent(resource.name)})`).all() as Array<{
       name: string;
       type: string;
@@ -63,7 +100,7 @@ export const sqliteAdapter: DbAdapter = {
   },
 
   async *streamRows(cfg, resource, opts?: StreamOpts) {
-    const db = new Database(fileOf(cfg), { readonly: true, fileMustExist: true });
+    const db = openDb(cfg, { readonly: true, fileMustExist: true });
     try {
       const stmt = db.prepare(`SELECT * FROM ${quoteIdent(resource.name)}`);
       for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
@@ -78,7 +115,7 @@ export const sqliteAdapter: DbAdapter = {
   },
 
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
-    const db = new Database(fileOf(cfg));
+    const db = openDb(cfg);
     const table = quoteIdent(resource.name);
     try {
       if (opts.disableFk) db.pragma('foreign_keys = OFF');
@@ -96,7 +133,7 @@ export const sqliteAdapter: DbAdapter = {
 
   async writeRows(cfg, resource, rows, opts?: WriteOpts) {
     if (!rows.length) return { rowsWritten: 0 };
-    const db = new Database(fileOf(cfg));
+    const db = openDb(cfg);
     const table = quoteIdent(resource.name);
     try {
       throwIfAborted(opts?.signal);

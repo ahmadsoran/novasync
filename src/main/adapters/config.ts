@@ -1,4 +1,5 @@
 import type { Connection, ConnectionConfig, ConnectionInput } from '@shared/types';
+import { replaceUriDatabase } from '@shared/uri';
 import { getSecret } from '../store/secrets';
 
 /**
@@ -49,4 +50,19 @@ export function hostOf(cfg: ConnectionConfig, fallback = '127.0.0.1'): string {
 export function portOf(cfg: ConnectionConfig, fallback: number): number {
   const n = Number(cfg.port);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Returns a config that talks to a specific catalog, rewriting URI path when present.
+ *
+ * @param cfg - Original connection config.
+ * @param database - Catalog name to connect to (empty = maintenance / server-only).
+ * @returns Copy with `database` and URI path updated.
+ */
+export function withDatabase(cfg: ConnectionConfig, database: string): ConnectionConfig {
+  return {
+    ...cfg,
+    database,
+    uri: cfg.uri ? replaceUriDatabase(cfg.uri, database) : undefined,
+  };
 }

@@ -1,5 +1,6 @@
 import { MongoClient, type Document } from 'mongodb';
 import type { ConnectionConfig } from '@shared/types';
+import { assertDatabaseName } from '@shared/uri';
 import { hostOf, portOf } from './config';
 import { throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
 
@@ -98,6 +99,22 @@ export const mongodbAdapter: DbAdapter = {
     } finally {
       await client.close();
     }
+  },
+
+  async listDatabases(cfg) {
+    const { client } = await connect(cfg);
+    try {
+      const { databases } = await client.db('admin').admin().listDatabases();
+      return databases.map((db) => db.name);
+    } finally {
+      await client.close();
+    }
+  },
+
+  async ensureDatabase(cfg, name) {
+    // MongoDB creates the catalog on first write; validate the name only.
+    assertDatabaseName(name);
+    void cfg;
   },
 };
 

@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/collapsible';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { Field, FieldLabel } from '@/components/ui/field';
 import {
   Select,
   SelectContent,
@@ -26,10 +27,12 @@ import {
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { ENGINE_LABELS, getEngineMeta, resourceKey } from '@shared/engines';
+import { engineHasServerCatalog } from '@shared/uri';
 import type {
   Connection,
   MappingWarning,
   SyncDone,
+  SyncProgress,
   SyncResource,
   TermLine,
 } from '@shared/types';
@@ -187,15 +190,18 @@ function defaultSourceId(
  * @param connections - Saved connections.
  * @param initialSourceId - Optional preselected cloud source.
  * @param onClose - Leaves the sync page (cancel or done).
+ * @param onRefresh - Reloads connections after a clone creates a new local target.
  */
 export function SyncView({
   connections,
   initialSourceId,
   onClose,
+  onRefresh,
 }: {
   connections: Connection[];
   initialSourceId?: string;
   onClose: () => void;
+  onRefresh?: () => Promise<void> | void;
 }) {
   const cloud = useMemo(
     () => connections.filter((c) => c.kind === 'cloud'),
@@ -218,12 +224,22 @@ export function SyncView({
   const [continueOnError, setContinueOnError] = useState(false);
   const [dropExisting, setDropExisting] = useState(true);
   const [disableFk, setDisableFk] = useState(true);
+  const [clone, setClone] = useState(false);
+  const [cloneDatabase, setCloneDatabase] = useState('');
   const [warning, setWarning] = useState<MappingWarning | null>(null);
   const [result, setResult] = useState<SyncDone | null>(null);
+  const [progress, setProgress] = useState<SyncProgress | null>(null);
   const unsubRef = useRef<Array<() => void>>([]);
 
   const source = connections.find((c) => c.id === sourceId);
   const target = connections.find((c) => c.id === targetId);
+  const canClone =
+    Boolean(
+      source &&
+        target &&
+        source.engine === target.engine &&
+        engineHasServerCatalog(source.engine),
+    );
   const resourceLabel = source
     ? getEngineMeta(source.engine).resourceLabel
     : 'Tables';
@@ -251,6 +267,14 @@ export function SyncView({
   }, [sourceId, connections]);
 
   useEffect(() => {
+    setCloneDatabase(source?.database ?? '');
+  }, [sourceId, source?.database]);
+
+  useEffect(() => {
+    if (!canClone) setClone(false);
+  }, [canClone]);
+
+  useEffect(() => {
     if (!sourceId || !targetId) {
       setWarning(null);
       return;
@@ -262,8 +286,8 @@ export function SyncView({
 
   const sourceTables = source?.tables ?? [];
   const targetNames = useMemo(
-    () => new Set(target?.tables.map((t) => t.name) ?? []),
-    [target],
+    () => new Set(clone ? [] : (target?.tables.map((t) => t.name) ?? [])),
+    [target, clone],
   );
   const filtered = sourceTables.filter((t) =>
     t.name.toLowerCase().includes(query.trim().toLowerCase()),
@@ -275,7 +299,12 @@ export function SyncView({
   const allSelected =
     sourceTables.length > 0 && selected.size === sourceTables.length;
   const someSelected = selected.size > 0 && !allSelected;
-  const canSync = Boolean(source && target && selected.size > 0);
+  const canSync = Boolean(
+    source &&
+      target &&
+      selected.size > 0 &&
+      (!clone || cloneDatabase.trim()),
+  );
 
   /**
    * Toggles one resource in the selection set.
@@ -305,23 +334,29 @@ export function SyncView({
 
   /**
    * Starts a real sync job and subscribes to live log/progress/done events.
+   * Progress uses rows copied vs remaining, not success-log count.
    */
   async function startSync() {
     if (!source || !target) return;
     clearListeners();
     setLines([]);
     setResult(null);
+    setProgress(null);
     setPhase('running');
 
     const offLog = window.electronAPI.sync.onLog((line) => {
       setLines((prev) => [...prev, line]);
     });
+    const offProgress = window.electronAPI.sync.onProgress((next) => {
+      setProgress(next);
+    });
     const offDone = window.electronAPI.sync.onDone((done) => {
       setResult(done);
       setPhase('done');
       clearListeners();
+      if (done.clonedConnectionId) void onRefresh?.();
     });
-    unsubRef.current = [offLog, offDone];
+    unsubRef.current = [offLog, offProgress, offDone];
 
     const started = await window.electronAPI.sync.start({
       sourceId: source.id,
@@ -330,11 +365,15 @@ export function SyncView({
         schema: t.schema,
         name: t.name,
         kind: t.kind,
+        rows: t.rows,
+        sizeBytes: t.sizeBytes,
       })),
       includeSchema,
       continueOnError,
       dropExisting,
       disableFk,
+      clone,
+      cloneDatabase: clone ? cloneDatabase.trim() : undefined,
     });
     if (!started.ok) {
       setLines((prev) => [
@@ -400,6 +439,35 @@ export function SyncView({
                 options={local}
                 value={targetId}
                 onChange={setTargetId}>
+                <label className='mt-2 flex cursor-pointer items-start gap-2 text-xs'>
+                  <Checkbox
+                    checked={clone}
+                    disabled={!canClone}
+                    onCheckedChange={(v) => setClone(v === true)}
+                    className='mt-0.5'
+                  />
+                  <span className='flex min-w-0 flex-col gap-0.5'>
+                    <span className='font-medium text-foreground'>
+                      Clone database
+                    </span>
+                    <span className='text-muted-foreground'>
+                      {canClone
+                        ? 'Create this database on the selected local server if it is missing, then sync into it.'
+                        : 'Pick a local server of the same engine (Postgres, MySQL, SQL Server, or MongoDB).'}
+                    </span>
+                  </span>
+                </label>
+                {clone && (
+                  <Field className='mt-2'>
+                    <FieldLabel htmlFor='clone-db'>New database name</FieldLabel>
+                    <Input
+                      id='clone-db'
+                      value={cloneDatabase}
+                      onChange={(e) => setCloneDatabase(e.target.value)}
+                      placeholder={source?.database || 'local_copy'}
+                    />
+                  </Field>
+                )}
                 <AdvancedConfig>
                   {target?.engine === 'redis' ? (
                     <ConfigSwitch
@@ -506,7 +574,16 @@ export function SyncView({
       ) : (
         <div className='min-h-0 flex-1 p-5'>
           <div className='h-full overflow-hidden rounded-lg border border-border'>
-            <SyncTerminal lines={lines} live running={phase === 'running'} />
+            <SyncTerminal
+              lines={lines}
+              live
+              running={phase === 'running'}
+              percent={progress?.percent}
+              rowsCopied={progress?.jobRowsCopied}
+              rowsTotal={progress?.jobRowsTotal}
+              remaining={progress?.remaining}
+              resource={progress?.resource}
+            />
           </div>
         </div>
       )}
@@ -533,7 +610,11 @@ export function SyncView({
         ) : phase === 'running' ? (
           <>
             <span className='font-mono text-xs text-muted-foreground'>
-              Streaming {selectedTables.length} objects to {target?.name}…
+              {progress && progress.jobRowsTotal > 0
+                ? `${compactRows(progress.jobRowsCopied)} / ${compactRows(progress.jobRowsTotal)} rows · ${compactRows(progress.remaining)} remaining${progress.resource ? ` · ${progress.resource}` : ''}`
+                : progress && progress.jobRowsCopied > 0
+                  ? `${compactRows(progress.jobRowsCopied)} rows copied${progress.resource ? ` · ${progress.resource}` : ''}`
+                  : `Copying ${selectedTables.length} objects to ${target?.name}…`}
             </span>
             <Button variant='outline' onClick={() => void cancelRunning()}>
               Cancel

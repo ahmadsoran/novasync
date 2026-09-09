@@ -1,7 +1,9 @@
 import type {
   Connection,
+  ConnectionFolder,
   ConnectionInput,
   IntrospectResult,
+  ListDatabasesResult,
   MappingWarning,
   OpenFileFilter,
   SyncDone,
@@ -31,6 +33,12 @@ export type ElectronAPI = {
     test: (input: ConnectionInput) => Promise<TestConnectionResult>;
     introspect: (id: string) => Promise<IntrospectResult>;
     clearData: (id: string) => Promise<TestConnectionResult>;
+    listDatabases: (input: ConnectionInput) => Promise<ListDatabasesResult>;
+  };
+  folders: {
+    list: () => Promise<ConnectionFolder[]>;
+    save: (folder: ConnectionFolder) => Promise<ConnectionFolder>;
+    delete: (id: string) => Promise<void>;
   };
   sync: {
     start: (options: SyncJobOptions) => Promise<{ ok: boolean; error?: string }>;

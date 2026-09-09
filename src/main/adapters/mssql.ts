@@ -1,7 +1,20 @@
 import sql from 'mssql';
 import type { ConnectionConfig } from '@shared/types';
-import { hostOf, portOf } from './config';
+import { assertDatabaseName } from '@shared/uri';
+import { hostOf, portOf, withDatabase } from './config';
 import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+
+const MAINTENANCE_DB = 'master';
+
+/**
+ * Quotes a SQL Server identifier with brackets.
+ *
+ * @param ident - Database, schema, or table name.
+ * @returns Bracket-quoted identifier.
+ */
+function quoteMssql(ident: string): string {
+  return `[${ident.replaceAll(']', ']]')}]`;
+}
 
 /**
  * Builds a mssql connection pool config.
@@ -16,7 +29,7 @@ function poolConfig(cfg: ConnectionConfig): sql.config {
   return {
     server: hostOf(cfg),
     port: portOf(cfg, 1433),
-    database: cfg.database,
+    database: cfg.database || MAINTENANCE_DB,
     user: cfg.username,
     password: cfg.password,
     options: {
@@ -132,6 +145,33 @@ export const mssqlAdapter: DbAdapter = {
         await req.query(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
       }
       return { rowsWritten: rows.length };
+    } finally {
+      await pool.close();
+    }
+  },
+
+  async listDatabases(cfg) {
+    const pool = await sql.connect(poolConfig(withDatabase(cfg, MAINTENANCE_DB)));
+    try {
+      const result = await pool.request().query<{ name: string }>(
+        `SELECT name FROM sys.databases ORDER BY name`,
+      );
+      return result.recordset.map((row) => row.name);
+    } finally {
+      await pool.close();
+    }
+  },
+
+  async ensureDatabase(cfg, name) {
+    const dbName = assertDatabaseName(name);
+    const pool = await sql.connect(poolConfig(withDatabase(cfg, MAINTENANCE_DB)));
+    try {
+      const escaped = dbName.replaceAll("'", "''");
+      await pool
+        .request()
+        .query(
+          `IF DB_ID(N'${escaped}') IS NULL CREATE DATABASE ${quoteMssql(dbName)}`,
+        );
     } finally {
       await pool.close();
     }

@@ -1,7 +1,10 @@
 import { Client } from 'pg';
 import type { ColumnOrField, ConnectionConfig, SyncResource } from '@shared/types';
-import { hostOf, portOf } from './config';
+import { assertDatabaseName, parseConnectionUri, replaceUriDatabase } from '@shared/uri';
+import { hostOf, portOf, withDatabase } from './config';
 import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, type PrepareOpts, type StreamOpts, type WriteOpts } from './types';
+
+const MAINTENANCE_DB = 'postgres';
 
 /**
  * Builds a node-postgres client from connection config.
@@ -11,16 +14,31 @@ import { inferSqlType, quoteIdent, throwIfAborted, toJsonValue, type DbAdapter, 
  */
 function clientOf(cfg: ConnectionConfig): Client {
   if (cfg.uri) {
-    return new Client({ connectionString: cfg.uri, ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined });
+    const parsed = parseConnectionUri('postgres', cfg.uri);
+    const database = cfg.database || parsed?.database || MAINTENANCE_DB;
+    return new Client({
+      connectionString: replaceUriDatabase(cfg.uri, database),
+      ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+    });
   }
   return new Client({
     host: hostOf(cfg),
     port: portOf(cfg, 5432),
-    database: cfg.database,
+    database: cfg.database || MAINTENANCE_DB,
     user: cfg.username,
     password: cfg.password,
     ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
   });
+}
+
+/**
+ * Connects to the maintenance database so CREATE DATABASE / listing can run.
+ *
+ * @param cfg - Runtime connection config.
+ * @returns Client aimed at `postgres`.
+ */
+function adminClient(cfg: ConnectionConfig): Client {
+  return clientOf(withDatabase(cfg, MAINTENANCE_DB));
 }
 
 /**
@@ -148,6 +166,35 @@ export const postgresAdapter: DbAdapter = {
         await client.query(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`, values);
       }
       return { rowsWritten: rows.length };
+    } finally {
+      await client.end();
+    }
+  },
+
+  async listDatabases(cfg) {
+    const client = adminClient(cfg);
+    await client.connect();
+    try {
+      const result = await client.query<{ datname: string }>(
+        `SELECT datname FROM pg_database WHERE datallowconn = true ORDER BY datname`,
+      );
+      return result.rows.map((row) => row.datname);
+    } finally {
+      await client.end();
+    }
+  },
+
+  async ensureDatabase(cfg, name) {
+    const dbName = assertDatabaseName(name);
+    const client = adminClient(cfg);
+    await client.connect();
+    try {
+      const exists = await client.query<{ exists: boolean }>(
+        `SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1) AS exists`,
+        [dbName],
+      );
+      if (exists.rows[0]?.exists) return;
+      await client.query(`CREATE DATABASE ${quoteIdent(dbName)}`);
     } finally {
       await client.end();
     }

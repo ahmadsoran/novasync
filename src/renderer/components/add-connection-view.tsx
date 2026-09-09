@@ -39,6 +39,7 @@ import type {
   DbEngine,
   EngineFamily,
 } from '@shared/types';
+import { engineHasServerCatalog, makeConnectionId, parseConnectionUri } from '@shared/uri';
 
 const FAMILIES: EngineFamily[] = ['sql', 'document', 'kv', 'search'];
 
@@ -111,26 +112,43 @@ export function AddConnectionView({
    * @returns ConnectionInput for save/test.
    */
   function payload(): ConnectionInput {
+    const parsed = uri.trim() ? parseConnectionUri(engine, uri.trim()) : null;
     return {
-      id: `${name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`,
+      id: makeConnectionId(name),
       name: name.trim(),
       kind,
       engine,
-      host: meta.usesFile ? filePath.trim() : host.trim(),
-      port: port.trim(),
+      host: meta.usesFile ? filePath.trim() : host.trim() || parsed?.host || '',
+      port: port.trim() || parsed?.port || '',
       database: meta.usesFile ? filePath.trim() : database.trim(),
-      username: username.trim(),
+      username: username.trim() || parsed?.username || '',
       ssl,
       uri: uri.trim() || undefined,
       filePath: filePath.trim() || undefined,
       authDatabase: engine === 'mongodb' ? authDatabase.trim() : undefined,
-      redisDb: engine === 'redis' ? Number(redisDb) || 0 : undefined,
+      redisDb: engine === 'redis' ? Number(redisDb) || parsed?.redisDb || 0 : undefined,
       password: password || undefined,
       apiKey: apiKey || undefined,
     };
+  }
+
+  /**
+   * Parses a pasted URI into host / port / user / database so the form and
+   * detail view show real values. Database stays editable for server import.
+   *
+   * @param next - Raw connection string from the input.
+   */
+  function onUriChange(next: string) {
+    setUri(next);
+    setTest('idle');
+    const parsed = parseConnectionUri(engine, next);
+    if (!parsed) return;
+    if (parsed.host) setHost(parsed.host);
+    if (parsed.port) setPort(parsed.port);
+    if (parsed.username) setUsername(parsed.username);
+    if (parsed.ssl) setSsl(true);
+    if (parsed.database) setDatabase(parsed.database);
+    if (parsed.redisDb != null) setRedisDb(String(parsed.redisDb));
   }
 
   /**
@@ -249,7 +267,7 @@ export function AddConnectionView({
                   id='conn-uri'
                   placeholder='Paste a connection string to skip host fields'
                   value={uri}
-                  onChange={(e) => setUri(e.target.value)}
+                  onChange={(e) => onUriChange(e.target.value)}
                 />
                 <FieldDescription>
                   When set, host/port/user are ignored by the driver.
@@ -300,15 +318,21 @@ export function AddConnectionView({
               </div>
             )}
 
-            {meta.usesDatabase && !uri && (
+            {meta.usesDatabase && (
               <Field>
-                <FieldLabel htmlFor='conn-db'>Database</FieldLabel>
+                <FieldLabel htmlFor='conn-db'>Database (optional)</FieldLabel>
                 <Input
                   id='conn-db'
                   placeholder='app_production'
                   value={database}
                   onChange={(e) => setDatabase(e.target.value)}
                 />
+                {engineHasServerCatalog(engine) && (
+                  <FieldDescription>
+                    Leave empty to import every database on this server into a
+                    new folder.
+                  </FieldDescription>
+                )}
               </Field>
             )}
 

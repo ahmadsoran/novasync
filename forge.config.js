@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const path = require('node:path');
 const { AutoUnpackNativesPlugin } = require('@electron-forge/plugin-auto-unpack-natives');
 const { WebpackPlugin } = require('@electron-forge/plugin-webpack');
@@ -9,6 +10,44 @@ const { rendererConfig } = require('./webpack.renderer.config');
 
 const iconBase = path.resolve(__dirname, 'assets/icons/icon');
 
+/**
+ * Webpack leaves these as runtime `require()`s, and the webpack plugin does
+ * not copy `node_modules` into the asar. Copy them so packaged app can load
+ * the native addons. DuckDB stays out: the npm package is ~2GB.
+ */
+const PACKAGED_NATIVE_EXTERNALS = ['better-sqlite3'];
+
+/** Install-time tools — not needed at runtime, and electron-rebuild compiles without them. */
+const SKIP_NATIVE_DEPS = new Set(['prebuild-install', 'node-gyp', 'node-addon-api']);
+
+/**
+ * Recursively copies a package and its production deps into the staged app.
+ *
+ * @param {string} moduleName - Package name, including scoped names like `@foo/bar`.
+ * @param {string} projectRoot - Project root that owns `node_modules`.
+ * @param {string} destRoot - Staged app directory that becomes the asar root.
+ * @param {Set<string>} seen - Packages already copied, to break cycles.
+ * @returns {void}
+ */
+function copyNativeModule(moduleName, projectRoot, destRoot, seen = new Set()) {
+  if (seen.has(moduleName) || SKIP_NATIVE_DEPS.has(moduleName)) return;
+  seen.add(moduleName);
+
+  const src = path.join(projectRoot, 'node_modules', moduleName);
+  if (!fs.existsSync(src)) {
+    console.warn(`[forge] skip missing native module: ${moduleName}`);
+    return;
+  }
+
+  const dest = path.join(destRoot, 'node_modules', moduleName);
+  fs.cpSync(src, dest, { recursive: true, dereference: true });
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(src, 'package.json'), 'utf8'));
+  for (const dep of Object.keys(pkg.dependencies || {})) {
+    copyNativeModule(dep, projectRoot, destRoot, seen);
+  }
+}
+
 /** @type {import('@electron-forge/shared-types').ForgeConfig} */
 module.exports = {
   packagerConfig: {
@@ -19,6 +58,22 @@ module.exports = {
     icon: iconBase,
     asar: true,
     extraResource: [path.resolve(__dirname, 'assets/icons')],
+  },
+  hooks: {
+    /**
+     * Copies webpack-external native modules into the staged app before
+     * electron-rebuild runs against that folder.
+     *
+     * @param {import('@electron-forge/shared-types').ResolvedForgeConfig} _config - Resolved Forge config.
+     * @param {string} buildPath - Staged app directory (asar contents).
+     * @returns {Promise<void>}
+     */
+    packageAfterCopy: async (_config, buildPath) => {
+      const projectRoot = __dirname;
+      for (const moduleName of PACKAGED_NATIVE_EXTERNALS) {
+        copyNativeModule(moduleName, projectRoot, buildPath);
+      }
+    },
   },
   rebuildConfig: {
     // DuckDB's node-gyp rebuild against Electron's ABI is unreliable; load it lazily instead.
