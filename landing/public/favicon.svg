@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#000000" />
+  <rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="oklch(0.646 0.158 253 / 60%)" stroke-width="1.5" />
+  <!-- NovaSync mark: an N formed by a downward sync flow. -->
+  <path d="M20 44 V20 L44 44 V20" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M32 50 v6 m-4 -3 l4 3 l4 -3" fill="none" stroke="oklch(0.72 0.13 233)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#000000" />
+    <title>Privacy — NovaSync</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #000000;
+        color: oklch(0.955 0.005 256);
+        font-family: 'Geist Sans', ui-sans-serif, system-ui, sans-serif;
+        padding: 4rem 1.5rem;
+        line-height: 1.6;
+      }
+      article { max-width: 640px; margin: 0 auto; }
+      h1 { font-size: 2rem; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 1.5rem; }
+      h2 { font-size: 1.1rem; margin-top: 2rem; }
+      p, li { color: oklch(0.685 0.018 256); }
+      a { color: oklch(0.646 0.158 253); }
+      .back { display: inline-block; margin-top: 2.5rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <article>
+        <h1>Privacy</h1>
+        <p>NovaSync is a local desktop application. It does not collect, transmit, or sell your data.</p>
+        <h2>Data we never touch</h2>
+        <ul>
+          <li>No analytics, telemetry, or tracking of any kind.</li>
+          <li>No accounts, no sign in, no cloud services run by NovaSync.</li>
+          <li>No advertising or third party advertising SDKs.</li>
+        </ul>
+        <h2>What stays on your device</h2>
+        <ul>
+          <li>Connection metadata (host, port, database names) is stored locally in your user data directory.</li>
+          <li>Database passwords are encrypted with Electron safeStorage, tied to your operating system keychain.</li>
+          <li>The renderer never receives raw passwords; connection URIs are redacted in the UI.</li>
+        </ul>
+        <h2>Network access</h2>
+        <p>NovaSync reaches the network only to connect to the database sources you configure. It contacts no other servers.</p>
+        <p>NovaSync is open source under the MIT license. You can audit every line at <a href="https://github.com/ahmadsoran/novasync">github.com/ahmadsoran/novasync</a>.</p>
+        <a class="back" href="./">← Back to NovaSync</a>
+      </article>
+    </main>
+  </body>
+</html>

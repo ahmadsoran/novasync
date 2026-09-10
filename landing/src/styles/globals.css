@@ -1,0 +1,95 @@
+@import 'tailwindcss';
+
+/*
+ * NovaSync landing page — design tokens.
+ * Backgrounds stay flat and skill-compliant (#000000 / #181818 / #1f1f1f / #272727).
+ * Brand accent colors are lifted from the desktop app (src/renderer/styles/globals.css)
+ * so the landing page reads as the same product.
+ */
+@theme {
+  --font-sans: 'Geist Sans', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, monospace;
+
+  /* Flat dark surfaces (skill B4 approved palette). */
+  --color-background: #000000;
+  --color-surface: #181818;
+  --color-surface-elevated: #1f1f1f;
+  --color-surface-hover: #272727;
+
+  /* Brand accents — match the app. */
+  --color-foreground: oklch(0.955 0.005 256);
+  --color-muted-foreground: oklch(0.685 0.018 256);
+  --color-primary: oklch(0.646 0.158 253);
+  --color-primary-foreground: oklch(0.985 0.004 256);
+  --color-cloud: oklch(0.72 0.13 233);
+  --color-local: oklch(0.79 0.13 78);
+  --color-success: oklch(0.74 0.17 152);
+  --color-border: oklch(1 0 0 / 9%);
+
+  /* Fluid motion easing (skill B7). */
+  --ease-fluid: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    /* Prevent orphaned words (skill B1). */
+    text-wrap: pretty;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  ::selection {
+    background: oklch(0.646 0.158 253 / 30%);
+    color: var(--color-foreground);
+  }
+
+  /* Visible focus ring everywhere (skill B9 accessibility requirement). */
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+}
+
+/* Utility: faint futuristic grid behind content. */
+.bg-grid {
+  background-image:
+    linear-gradient(to right, oklch(1 0 0 / 4%) 1px, transparent 1px),
+    linear-gradient(to bottom, oklch(1 0 0 / 4%) 1px, transparent 1px);
+  background-size: 56px 56px;
+}
+
+/* Utility: blurred solid-color glow orb (not a gradient — a solid blurred shape). */
+.glow-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(96px);
+  opacity: 0.5;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* Respect reduced motion globally (skill B7 / B9). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
