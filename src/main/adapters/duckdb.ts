@@ -1,15 +1,20 @@
 import { promisify } from 'node:util';
-import type { ConnectionConfig } from '@shared/types';
+import type { ConnectionConfig, SyncResource } from '@shared/types';
 import {
   inferSqlType,
   quoteIdent,
   throwIfAborted,
   toJsonValue,
+  type CloneJobOpts,
   type DbAdapter,
   type LoadOpts,
   type LoadSession,
+  type PackedWrite,
+  type PackedWriteResult,
   type PrepareOpts,
+  type SourceJobSession,
   type StreamOpts,
+  type TargetJobSession,
   type WriteOpts,
 } from './types';
 
@@ -99,6 +104,131 @@ async function insertDuckBatch(
 }
 
 /**
+ * Quoted schema.table for DuckDB.
+ *
+ * @param resource - Table.
+ * @returns Quoted identifier.
+ */
+function duckTable(resource: SyncResource): string {
+  return `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
+}
+
+/**
+ * Reads DuckDB columns on an open handle.
+ *
+ * @param all - Promisified all helper.
+ * @param resource - Table.
+ * @returns Column list.
+ */
+async function readDuckSchemaOn(all: DuckHandle['all'], resource: SyncResource) {
+  const cols = await all(
+    `SELECT column_name AS name, data_type AS type, is_nullable AS nullable
+     FROM information_schema.columns
+     WHERE table_schema = ? AND table_name = ?
+     ORDER BY ordinal_position`,
+    resource.schema ?? 'main',
+    resource.name,
+  );
+  return cols.map((c) => ({
+    name: String(c.name),
+    type: String(c.type),
+    nullable: String(c.nullable) !== 'NO',
+  }));
+}
+
+/**
+ * Creates a mapper-path DuckDB table on an open handle.
+ *
+ * @param run - Promisified run helper.
+ * @param resource - Table.
+ * @param opts - Prepare flags.
+ */
+async function prepareDuckTargetOn(run: DuckHandle['run'], resource: SyncResource, opts: PrepareOpts): Promise<void> {
+  const schema = resource.schema ?? 'main';
+  const table = duckTable(resource);
+  await run(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema)}`);
+  if (opts.dropExisting) await run(`DROP TABLE IF EXISTS ${table}`);
+  if (opts.includeSchema && opts.columns?.length) {
+    const cols = opts.columns
+      .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'duckdb')}`)
+      .join(', ');
+    await run(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
+  }
+}
+
+/**
+ * Writes packed groups with one transaction per table (DuckDB has no savepoints here).
+ *
+ * @param handle - Open DuckDB handle.
+ * @param batches - Per-table row groups.
+ * @param opts - Abort and continue-on-error.
+ * @returns Per-table results.
+ */
+async function writeDuckPacked(
+  handle: DuckHandle,
+  batches: PackedWrite[],
+  opts: { signal?: AbortSignal; continueOnError?: boolean },
+): Promise<PackedWriteResult[]> {
+  const results: PackedWriteResult[] = [];
+  if (!batches.length) return results;
+  for (const batch of batches) {
+    try {
+      throwIfAborted(opts.signal);
+      await handle.run('BEGIN TRANSACTION');
+      if (batch.rows.length) await insertDuckBatch(handle.run, duckTable(batch.resource), batch.rows, opts.signal);
+      await handle.run('COMMIT');
+      results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
+    } catch (error) {
+      await handle.run('ROLLBACK').catch(() => undefined);
+      const message = error instanceof Error ? error.message : String(error);
+      results.push({ resource: batch.resource, rowsWritten: 0, error: message });
+      if (!opts.continueOnError) throw error;
+    }
+  }
+  return results;
+}
+
+/**
+ * Opens a per-table DuckDB load session.
+ *
+ * @param handle - Open handle.
+ * @param resource - Destination table.
+ * @param opts - Load options.
+ * @param sessionOpts - Whether to close on finish.
+ * @returns Load session.
+ */
+async function openDuckLoadSession(
+  handle: DuckHandle,
+  resource: SyncResource,
+  opts: LoadOpts,
+  sessionOpts: { close: boolean },
+): Promise<LoadSession> {
+  const table = duckTable(resource);
+  await handle.run('BEGIN TRANSACTION');
+  let finished = false;
+  return {
+    method: 'batched INSERT',
+    async writeBatch(rows) {
+      throwIfAborted(opts.signal);
+      await insertDuckBatch(handle.run, table, rows, opts.signal);
+      return { rowsWritten: rows.length };
+    },
+    async finish() {
+      if (finished) return;
+      finished = true;
+      await handle.run('COMMIT');
+      if (sessionOpts.close) await handle.close();
+    },
+    async abort() {
+      if (finished) return;
+      finished = true;
+      await handle.run('ROLLBACK').catch(() => undefined);
+      if (sessionOpts.close) await handle.close().catch(() => undefined);
+    },
+  };
+}
+
+/**
  * DuckDB adapter for local analytics targets.
  */
 export const duckdbAdapter: DbAdapter = {
@@ -142,19 +272,7 @@ export const duckdbAdapter: DbAdapter = {
   async readSchema(cfg, resource) {
     const { all, close } = open(cfg);
     try {
-      const cols = await all(
-        `SELECT column_name AS name, data_type AS type, is_nullable AS nullable
-         FROM information_schema.columns
-         WHERE table_schema = ? AND table_name = ?
-         ORDER BY ordinal_position`,
-        resource.schema ?? 'main',
-        resource.name,
-      );
-      return cols.map((c) => ({
-        name: String(c.name),
-        type: String(c.type),
-        nullable: String(c.nullable) !== 'NO',
-      }));
+      return await readDuckSchemaOn(all, resource);
     } finally {
       await close();
     }
@@ -163,7 +281,7 @@ export const duckdbAdapter: DbAdapter = {
   async *streamRows(cfg, resource, opts?: StreamOpts) {
     const { all, close } = open(cfg);
     try {
-      const table = `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
+      const table = duckTable(resource);
       const rows = await all(`SELECT * FROM ${table}`);
       for (const row of rows) {
         throwIfAborted(opts?.signal);
@@ -178,17 +296,8 @@ export const duckdbAdapter: DbAdapter = {
 
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const { run, close } = open(cfg);
-    const schema = resource.schema ?? 'main';
-    const table = `${quoteIdent(schema)}.${quoteIdent(resource.name)}`;
     try {
-      await run(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema)}`);
-      if (opts.dropExisting) await run(`DROP TABLE IF EXISTS ${table}`);
-      if (opts.includeSchema && opts.columns?.length) {
-        const cols = opts.columns
-          .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'duckdb')}`)
-          .join(', ');
-        await run(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
-      }
+      await prepareDuckTargetOn(run, resource, opts);
     } finally {
       await close();
     }
@@ -197,7 +306,7 @@ export const duckdbAdapter: DbAdapter = {
   async writeRows(cfg, resource, rows, opts?: WriteOpts) {
     if (!rows.length) return { rowsWritten: 0 };
     const { run, close } = open(cfg);
-    const table = `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
+    const table = duckTable(resource);
     try {
       throwIfAborted(opts?.signal);
       await insertDuckBatch(run, table, rows, opts?.signal);
@@ -209,35 +318,56 @@ export const duckdbAdapter: DbAdapter = {
 
   async beginLoad(cfg, resource, opts: LoadOpts) {
     const handle = open(cfg);
-    const table = `${quoteIdent(resource.schema ?? 'main')}.${quoteIdent(resource.name)}`;
     try {
-      await handle.run('BEGIN TRANSACTION');
-      let finished = false;
-      const session: LoadSession = {
-        method: 'batched INSERT',
-        async writeBatch(rows) {
-          throwIfAborted(opts.signal);
-          await insertDuckBatch(handle.run, table, rows, opts.signal);
-          return { rowsWritten: rows.length };
-        },
-        async finish() {
-          if (finished) return;
-          finished = true;
-          await handle.run('COMMIT');
-          await handle.close();
-        },
-        async abort() {
-          if (finished) return;
-          finished = true;
-          await handle.run('ROLLBACK').catch(() => undefined);
-          await handle.close().catch(() => undefined);
-        },
-      };
-      return session;
+      return await openDuckLoadSession(handle, resource, opts, { close: true });
     } catch (error) {
       await handle.close().catch(() => undefined);
       throw error;
     }
+  },
+
+  async beginSourceJob(cfg, opts) {
+    const handle = open(cfg);
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await handle.close().catch(() => undefined);
+    };
+    return {
+      readSchema: (resource) => readDuckSchemaOn(handle.all, resource),
+      async *streamRows(resource, streamOpts) {
+        const rows = await handle.all(`SELECT * FROM ${duckTable(resource)}`);
+        for (const row of rows) {
+          throwIfAborted(streamOpts?.signal ?? opts?.signal);
+          const mapped: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+          yield mapped;
+        }
+      },
+      finish: close,
+      abort: close,
+    };
+  },
+
+  async beginTargetJob(cfg, opts) {
+    const handle = open(cfg);
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await handle.close().catch(() => undefined);
+    };
+    return {
+      prepareTarget: (resource, prepareOpts) => prepareDuckTargetOn(handle.run, resource, prepareOpts),
+      writePacked: (batches) => writeDuckPacked(handle, batches, opts),
+      beginLoad: (resource, loadOpts) => openDuckLoadSession(handle, resource, loadOpts, { close: false }),
+      finish: close,
+      abort: async () => {
+        await handle.run('ROLLBACK').catch(() => undefined);
+        await close();
+      },
+    };
   },
 };
 

@@ -1,15 +1,20 @@
 import type BetterSqlite3 from 'better-sqlite3';
-import type { ConnectionConfig } from '@shared/types';
+import type { ConnectionConfig, SyncResource } from '@shared/types';
 import {
   inferSqlType,
   quoteIdent,
   throwIfAborted,
   toJsonValue,
+  type CloneJobOpts,
   type DbAdapter,
   type LoadOpts,
   type LoadSession,
+  type PackedWrite,
+  type PackedWriteResult,
   type PrepareOpts,
+  type SourceJobSession,
   type StreamOpts,
+  type TargetJobSession,
   type WriteOpts,
 } from './types';
 
@@ -66,6 +71,266 @@ function openDb(cfg: ConnectionConfig, options?: BetterSqlite3.Options): BetterS
 }
 
 /**
+ * Reads SQLite columns on an open database.
+ *
+ * @param db - Open database.
+ * @param resource - Table.
+ * @returns Column list.
+ */
+function readSqliteSchemaOn(db: BetterSqlite3.Database, resource: SyncResource) {
+  const cols = db.prepare(`PRAGMA table_info(${quoteIdent(resource.name)})`).all() as Array<{
+    name: string;
+    type: string;
+    notnull: number;
+  }>;
+  return cols.map((c) => ({ name: c.name, type: c.type || 'TEXT', nullable: c.notnull === 0 }));
+}
+
+/**
+ * Yields mapped rows from an open SQLite database.
+ *
+ * @param db - Open database.
+ * @param resource - Table.
+ * @param signal - Abort signal.
+ * @returns Row generator.
+ */
+function* iterateSqliteRows(
+  db: BetterSqlite3.Database,
+  resource: SyncResource,
+  signal?: AbortSignal,
+): Generator<Record<string, unknown>> {
+  const stmt = db.prepare(`SELECT * FROM ${quoteIdent(resource.name)}`);
+  for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+    throwIfAborted(signal);
+    const mapped: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+    yield mapped;
+  }
+}
+
+/**
+ * Creates a mapper-path SQLite table on an open database.
+ *
+ * @param db - Open database.
+ * @param resource - Table.
+ * @param opts - Prepare flags.
+ */
+function prepareSqliteTargetOn(db: BetterSqlite3.Database, resource: SyncResource, opts: PrepareOpts): void {
+  const table = quoteIdent(resource.name);
+  if (opts.disableFk) db.pragma('foreign_keys = OFF');
+  if (opts.dropExisting) db.exec(`DROP TABLE IF EXISTS ${table}`);
+  if (opts.includeSchema && opts.columns?.length) {
+    const cols = opts.columns
+      .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'sqlite')}`)
+      .join(', ');
+    db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
+  }
+}
+
+/**
+ * Writes packed small-table groups with savepoints inside one transaction.
+ *
+ * @param db - Open database.
+ * @param batches - Per-table row groups.
+ * @param opts - Abort and continue-on-error.
+ * @returns Per-table results.
+ */
+function writeSqlitePacked(
+  db: BetterSqlite3.Database,
+  batches: PackedWrite[],
+  opts: { signal?: AbortSignal; continueOnError?: boolean },
+): PackedWriteResult[] {
+  const results: PackedWriteResult[] = [];
+  if (!batches.length) return results;
+  db.exec('BEGIN');
+  let sp = 0;
+  try {
+    for (const batch of batches) {
+      const name = `sp_${sp}`;
+      sp += 1;
+      try {
+        throwIfAborted(opts.signal);
+        db.exec(`SAVEPOINT ${name}`);
+        if (batch.rows.length) insertSqliteRows(db, batch.resource.name, batch.rows, opts.signal);
+        db.exec(`RELEASE SAVEPOINT ${name}`);
+        results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
+      } catch (error) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${name}`);
+        } catch {
+          // No savepoint.
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({ resource: batch.resource, rowsWritten: 0, error: message });
+        if (!opts.continueOnError) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+      }
+    }
+    db.exec('COMMIT');
+    return results;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Already rolled back.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Opens a source job session on one SQLite handle.
+ *
+ * @param cfg - Source config.
+ * @param opts - Abort signal.
+ * @returns Source session.
+ */
+function openSqliteSourceJob(cfg: ConnectionConfig, opts?: { signal?: AbortSignal }): SourceJobSession {
+  const db = openDb(cfg, { readonly: true, fileMustExist: true });
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      db.close();
+    } catch {
+      // Already closed.
+    }
+  };
+  return {
+    async readSchema(resource) {
+      return readSqliteSchemaOn(db, resource);
+    },
+    async *streamRows(resource, streamOpts) {
+      yield* iterateSqliteRows(db, resource, streamOpts?.signal ?? opts?.signal);
+    },
+    finish: close,
+    abort: close,
+  };
+}
+
+/**
+ * Opens a target job session on one SQLite handle (WAL, sync off for the job).
+ *
+ * @param cfg - Target config.
+ * @param opts - Job flags.
+ * @returns Target session.
+ */
+function openSqliteTargetJob(cfg: ConnectionConfig, opts: CloneJobOpts): TargetJobSession {
+  const db = openDb(cfg);
+  const previousSync = String(db.pragma('synchronous', { simple: true }) ?? '2');
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = OFF');
+  if (opts.disableFk) db.pragma('foreign_keys = OFF');
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      db.pragma(`synchronous = ${previousSync}`);
+      db.close();
+    } catch {
+      // Already closed.
+    }
+  };
+  return {
+    async prepareTarget(resource, prepareOpts) {
+      prepareSqliteTargetOn(db, resource, prepareOpts);
+    },
+    async writePacked(batches) {
+      return writeSqlitePacked(db, batches, opts);
+    },
+    async beginLoad(resource, loadOpts) {
+      return openSqliteLoadSession(db, resource, loadOpts, { close: false, restoreSync: false });
+    },
+    finish: close,
+    abort: async () => {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // No transaction.
+      }
+      await close();
+    },
+  };
+}
+
+/**
+ * Opens a per-table SQLite load session.
+ *
+ * @param db - Open database.
+ * @param resource - Destination table.
+ * @param opts - Load options.
+ * @param sessionOpts - Whether to close and restore synchronous on finish.
+ * @returns Load session.
+ */
+function openSqliteLoadSession(
+  db: BetterSqlite3.Database,
+  resource: SyncResource,
+  opts: LoadOpts,
+  sessionOpts: { close: boolean; restoreSync: boolean; previousSync?: string },
+): LoadSession {
+  if (sessionOpts.restoreSync && sessionOpts.previousSync == null) {
+    sessionOpts.previousSync = String(db.pragma('synchronous', { simple: true }) ?? '2');
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = OFF');
+  }
+  if (opts.disableFk) db.pragma('foreign_keys = OFF');
+  db.exec('BEGIN');
+  const restore = suspendSqliteIndexes(db, resource.name);
+  let stmt: BetterSqlite3.Statement | undefined;
+  let keys: string[] | undefined = opts.columns?.map((c) => c.name).filter(Boolean);
+  let finished = false;
+  return {
+    method: 'SQLite transaction',
+    async writeBatch(rows) {
+      throwIfAborted(opts.signal);
+      if (!rows.length) return { rowsWritten: 0 };
+      if (!keys?.length) keys = Object.keys(rows[0]);
+      if (!stmt) {
+        const table = quoteIdent(resource.name);
+        const colList = keys.map((k) => quoteIdent(k)).join(', ');
+        const placeholders = keys.map(() => '?').join(', ');
+        stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
+      }
+      for (const row of rows) {
+        throwIfAborted(opts.signal);
+        stmt.run(keys.map((k) => serialize(row[k])));
+      }
+      return { rowsWritten: rows.length };
+    },
+    async finish() {
+      if (finished) return;
+      finished = true;
+      db.exec('COMMIT');
+      restoreSqliteIndexes(db, restore);
+      if (sessionOpts.restoreSync && sessionOpts.previousSync != null) {
+        db.pragma(`synchronous = ${sessionOpts.previousSync}`);
+      }
+      if (sessionOpts.close) db.close();
+    },
+    async abort() {
+      if (finished) return;
+      finished = true;
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Already closed or no transaction.
+      }
+      if (sessionOpts.close) {
+        try {
+          db.close();
+        } catch {
+          // Ignore.
+        }
+      }
+    },
+  };
+}
+
+/**
  * SQLite adapter using better-sqlite3.
  */
 export const sqliteAdapter: DbAdapter = {
@@ -101,25 +366,17 @@ export const sqliteAdapter: DbAdapter = {
 
   async readSchema(cfg, resource) {
     const db = openDb(cfg, { readonly: true, fileMustExist: true });
-    const cols = db.prepare(`PRAGMA table_info(${quoteIdent(resource.name)})`).all() as Array<{
-      name: string;
-      type: string;
-      notnull: number;
-    }>;
-    db.close();
-    return cols.map((c) => ({ name: c.name, type: c.type || 'TEXT', nullable: c.notnull === 0 }));
+    try {
+      return readSqliteSchemaOn(db, resource);
+    } finally {
+      db.close();
+    }
   },
 
   async *streamRows(cfg, resource, opts?: StreamOpts) {
     const db = openDb(cfg, { readonly: true, fileMustExist: true });
     try {
-      const stmt = db.prepare(`SELECT * FROM ${quoteIdent(resource.name)}`);
-      for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
-        throwIfAborted(opts?.signal);
-        const mapped: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
-        yield mapped;
-      }
+      yield* iterateSqliteRows(db, resource, opts?.signal);
     } finally {
       db.close();
     }
@@ -127,16 +384,8 @@ export const sqliteAdapter: DbAdapter = {
 
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const db = openDb(cfg);
-    const table = quoteIdent(resource.name);
     try {
-      if (opts.disableFk) db.pragma('foreign_keys = OFF');
-      if (opts.dropExisting) db.exec(`DROP TABLE IF EXISTS ${table}`);
-      if (opts.includeSchema && opts.columns?.length) {
-        const cols = opts.columns
-          .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'sqlite')}`)
-          .join(', ');
-        db.exec(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
-      }
+      prepareSqliteTargetOn(db, resource, opts);
     } finally {
       db.close();
     }
@@ -158,62 +407,19 @@ export const sqliteAdapter: DbAdapter = {
   async beginLoad(cfg, resource, opts: LoadOpts) {
     const db = openDb(cfg);
     try {
-      const previousSync = String(db.pragma('synchronous', { simple: true }) ?? '2');
-      db.pragma('journal_mode = WAL');
-      db.pragma('synchronous = OFF');
-      if (opts.disableFk) db.pragma('foreign_keys = OFF');
-      db.exec('BEGIN');
-      const restore = suspendSqliteIndexes(db, resource.name);
-      let stmt: BetterSqlite3.Statement | undefined;
-      let keys: string[] | undefined = opts.columns?.map((c) => c.name).filter(Boolean);
-      let finished = false;
-
-      const session: LoadSession = {
-        method: 'SQLite transaction',
-        async writeBatch(rows) {
-          throwIfAborted(opts.signal);
-          if (!rows.length) return { rowsWritten: 0 };
-          if (!keys?.length) keys = Object.keys(rows[0]);
-          if (!stmt) {
-            const table = quoteIdent(resource.name);
-            const colList = keys.map((k) => quoteIdent(k)).join(', ');
-            const placeholders = keys.map(() => '?').join(', ');
-            stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
-          }
-          for (const row of rows) {
-            throwIfAborted(opts.signal);
-            stmt.run(keys.map((k) => serialize(row[k])));
-          }
-          return { rowsWritten: rows.length };
-        },
-        async finish() {
-          if (finished) return;
-          finished = true;
-          db.exec('COMMIT');
-          restoreSqliteIndexes(db, restore);
-          db.pragma(`synchronous = ${previousSync}`);
-          db.close();
-        },
-        async abort() {
-          if (finished) return;
-          finished = true;
-          try {
-            db.exec('ROLLBACK');
-          } catch {
-            // Already closed or no transaction.
-          }
-          try {
-            db.close();
-          } catch {
-            // Ignore.
-          }
-        },
-      };
-      return session;
+      return openSqliteLoadSession(db, resource, opts, { close: true, restoreSync: true });
     } catch (error) {
       db.close();
       throw error;
     }
+  },
+
+  async beginSourceJob(cfg, opts) {
+    return openSqliteSourceJob(cfg, opts);
+  },
+
+  async beginTargetJob(cfg, opts) {
+    return openSqliteTargetJob(cfg, opts);
   },
 };
 
@@ -231,18 +437,36 @@ function insertSqliteBatch(
   rows: Record<string, unknown>[],
   signal?: AbortSignal,
 ): void {
+  const tx = db.transaction((batch: Record<string, unknown>[]) => {
+    insertSqliteRows(db, tableName, batch, signal);
+  });
+  tx(rows);
+}
+
+/**
+ * Inserts rows with a prepared statement (caller owns the transaction).
+ *
+ * @param db - Open database.
+ * @param tableName - Unquoted table name.
+ * @param rows - Rows to insert.
+ * @param signal - Optional abort signal.
+ */
+function insertSqliteRows(
+  db: BetterSqlite3.Database,
+  tableName: string,
+  rows: Record<string, unknown>[],
+  signal?: AbortSignal,
+): void {
+  if (!rows.length) return;
   const keys = Object.keys(rows[0]);
   const table = quoteIdent(tableName);
   const colList = keys.map((k) => quoteIdent(k)).join(', ');
   const placeholders = keys.map(() => '?').join(', ');
   const stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
-  const tx = db.transaction((batch: Record<string, unknown>[]) => {
-    for (const row of batch) {
-      throwIfAborted(signal);
-      stmt.run(keys.map((k) => serialize(row[k])));
-    }
-  });
-  tx(rows);
+  for (const row of rows) {
+    throwIfAborted(signal);
+    stmt.run(keys.map((k) => serialize(row[k])));
+  }
 }
 
 /**

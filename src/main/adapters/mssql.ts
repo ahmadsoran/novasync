@@ -1,16 +1,21 @@
 import sql from 'mssql';
-import type { ConnectionConfig } from '@shared/types';
+import type { ConnectionConfig, SyncResource } from '@shared/types';
 import { assertDatabaseName } from '@shared/uri';
 import { hostOf, portOf, withDatabase } from './config';
 import {
   inferSqlType,
   throwIfAborted,
   toJsonValue,
+  type CloneJobOpts,
   type DbAdapter,
   type LoadOpts,
   type LoadSession,
+  type PackedWrite,
+  type PackedWriteResult,
   type PrepareOpts,
+  type SourceJobSession,
   type StreamOpts,
+  type TargetJobSession,
   type WriteOpts,
 } from './types';
 
@@ -109,6 +114,206 @@ function poolConfig(cfg: ConnectionConfig): sql.config {
 }
 
 /**
+ * Reads SQL Server columns on an open pool.
+ *
+ * @param pool - Open pool.
+ * @param resource - Table.
+ * @returns Column list.
+ */
+async function readMssqlSchemaOn(pool: sql.ConnectionPool, resource: SyncResource) {
+  const result = await pool
+    .request()
+    .input('schema', resource.schema ?? 'dbo')
+    .input('name', resource.name)
+    .query<{ name: string; type: string; nullable: boolean }>(`
+      SELECT c.name AS name, ty.name AS type, c.is_nullable AS nullable
+      FROM sys.columns c
+      JOIN sys.tables t ON t.object_id = c.object_id
+      JOIN sys.schemas s ON s.schema_id = t.schema_id
+      JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+      WHERE s.name = @schema AND t.name = @name
+      ORDER BY c.column_id
+    `);
+  return result.recordset.map((r) => ({ name: r.name, type: r.type, nullable: Boolean(r.nullable) }));
+}
+
+/**
+ * Streams SELECT * on an open pool without closing it.
+ *
+ * @param pool - Open pool.
+ * @param resource - Table.
+ * @param signal - Abort signal.
+ * @returns Mapped row generator.
+ */
+async function* streamMssqlRows(
+  pool: sql.ConnectionPool,
+  resource: SyncResource,
+  signal?: AbortSignal,
+): AsyncGenerator<Record<string, unknown>> {
+  const table = tableSql(resource);
+  const request = pool.request();
+  request.stream = true;
+  const pending: Record<string, unknown>[] = [];
+  let done = false;
+  let error: unknown;
+  let notify: (() => void) | undefined;
+
+  request.on('row', (row: Record<string, unknown>) => {
+    pending.push(row);
+    if (pending.length > 2000) request.pause();
+    notify?.();
+  });
+  request.on('error', (err: Error) => {
+    error = err;
+    notify?.();
+  });
+  request.on('done', () => {
+    done = true;
+    notify?.();
+  });
+  void request.query(`SELECT * FROM ${table}`);
+
+  try {
+    while (true) {
+      throwIfAborted(signal);
+      if (error) throw error;
+      if (pending.length) {
+        const row = pending.shift()!;
+        if (pending.length < 500) request.resume();
+        const mapped: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+        yield mapped;
+        continue;
+      }
+      if (done) return;
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
+    }
+  } finally {
+    try {
+      request.cancel();
+    } catch {
+      // Query already finished.
+    }
+  }
+}
+
+/**
+ * Creates a mapper-path SQL Server table on an open pool.
+ *
+ * @param pool - Open pool.
+ * @param resource - Table.
+ * @param opts - Prepare flags.
+ */
+async function prepareMssqlTargetOn(
+  pool: sql.ConnectionPool,
+  resource: SyncResource,
+  opts: PrepareOpts,
+): Promise<void> {
+  const schema = resource.schema ?? 'dbo';
+  const table = tableSql(resource);
+  if (opts.disableFk) await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+  await pool.request().query(`IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = '${schema.replaceAll("'", "''")}') EXEC('CREATE SCHEMA ${quoteMssql(schema)}')`);
+  if (opts.dropExisting) {
+    await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NOT NULL DROP TABLE ${table}`);
+  }
+  if (opts.includeSchema && opts.columns?.length) {
+    const cols = opts.columns
+      .map((c) => `${quoteMssql(c.name)} ${c.type || inferSqlType(null, 'mssql')}`)
+      .join(', ');
+    await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NULL CREATE TABLE ${table} (${cols})`);
+  }
+}
+
+/**
+ * Writes packed groups with a savepoint per table (SQL Server SAVE TRANSACTION).
+ *
+ * @param pool - Open pool.
+ * @param batches - Per-table row groups.
+ * @param opts - Abort and continue-on-error.
+ * @returns Per-table results.
+ */
+async function writeMssqlPacked(
+  pool: sql.ConnectionPool,
+  batches: PackedWrite[],
+  opts: { signal?: AbortSignal; continueOnError?: boolean },
+): Promise<PackedWriteResult[]> {
+  const results: PackedWriteResult[] = [];
+  if (!batches.length) return results;
+  await pool.request().query('BEGIN TRANSACTION');
+  let sp = 0;
+  try {
+    for (const batch of batches) {
+      const name = `sp${sp}`;
+      sp += 1;
+      try {
+        throwIfAborted(opts.signal);
+        await pool.request().query(`SAVE TRANSACTION ${name}`);
+        if (batch.rows.length) await insertMssqlBatch(pool, tableSql(batch.resource), batch.rows, opts.signal);
+        results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
+      } catch (error) {
+        await pool.request().query(`ROLLBACK TRANSACTION ${name}`).catch(() => undefined);
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({ resource: batch.resource, rowsWritten: 0, error: message });
+        if (!opts.continueOnError) {
+          await pool.request().query('ROLLBACK');
+          throw error;
+        }
+      }
+    }
+    await pool.request().query('COMMIT');
+    return results;
+  } catch (error) {
+    await pool.request().query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Opens a per-table load session on an existing pool.
+ *
+ * @param pool - Open pool.
+ * @param resource - Destination table.
+ * @param opts - Load options.
+ * @param sessionOpts - Whether to close the pool on finish.
+ * @returns Load session.
+ */
+async function openMssqlLoadSession(
+  pool: sql.ConnectionPool,
+  resource: SyncResource,
+  opts: LoadOpts,
+  sessionOpts: { close: boolean },
+): Promise<LoadSession> {
+  const table = tableSql(resource);
+  if (opts.disableFk) {
+    await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+  }
+  await pool.request().query('BEGIN TRANSACTION');
+  let finished = false;
+  return {
+    method: 'batched INSERT',
+    async writeBatch(rows) {
+      throwIfAborted(opts.signal);
+      await insertMssqlBatch(pool, table, rows, opts.signal);
+      return { rowsWritten: rows.length };
+    },
+    async finish() {
+      if (finished) return;
+      finished = true;
+      await pool.request().query('COMMIT');
+      if (sessionOpts.close) await pool.close();
+    },
+    async abort() {
+      if (finished) return;
+      finished = true;
+      await pool.request().query('ROLLBACK').catch(() => undefined);
+      if (sessionOpts.close) await pool.close().catch(() => undefined);
+    },
+  };
+}
+
+/**
  * Microsoft SQL Server adapter.
  */
 export const mssqlAdapter: DbAdapter = {
@@ -144,91 +349,26 @@ export const mssqlAdapter: DbAdapter = {
 
   async readSchema(cfg, resource) {
     const pool = await sql.connect(poolConfig(cfg));
-    const result = await pool
-      .request()
-      .input('schema', resource.schema ?? 'dbo')
-      .input('name', resource.name)
-      .query<{ name: string; type: string; nullable: boolean }>(`
-        SELECT c.name AS name, ty.name AS type, c.is_nullable AS nullable
-        FROM sys.columns c
-        JOIN sys.tables t ON t.object_id = c.object_id
-        JOIN sys.schemas s ON s.schema_id = t.schema_id
-        JOIN sys.types ty ON ty.user_type_id = c.user_type_id
-        WHERE s.name = @schema AND t.name = @name
-        ORDER BY c.column_id
-      `);
-    await pool.close();
-    return result.recordset.map((r) => ({ name: r.name, type: r.type, nullable: Boolean(r.nullable) }));
+    try {
+      return await readMssqlSchemaOn(pool, resource);
+    } finally {
+      await pool.close();
+    }
   },
 
   async *streamRows(cfg, resource, opts?: StreamOpts) {
     const pool = await sql.connect(poolConfig(cfg));
-    const table = tableSql(resource);
-    const request = pool.request();
-    request.stream = true;
-    const pending: Record<string, unknown>[] = [];
-    let done = false;
-    let error: unknown;
-    let notify: (() => void) | undefined;
-
-    request.on('row', (row: Record<string, unknown>) => {
-      pending.push(row);
-      if (pending.length > 2000) request.pause();
-      notify?.();
-    });
-    request.on('error', (err: Error) => {
-      error = err;
-      notify?.();
-    });
-    request.on('done', () => {
-      done = true;
-      notify?.();
-    });
-    void request.query(`SELECT * FROM ${table}`);
-
     try {
-      while (true) {
-        throwIfAborted(opts?.signal);
-        if (error) throw error;
-        if (pending.length) {
-          const row = pending.shift()!;
-          if (pending.length < 500) request.resume();
-          const mapped: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
-          yield mapped;
-          continue;
-        }
-        if (done) return;
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-      }
+      yield* streamMssqlRows(pool, resource, opts?.signal);
     } finally {
-      try {
-        request.cancel();
-      } catch {
-        // Query already finished.
-      }
       await pool.close();
     }
   },
 
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const pool = await sql.connect(poolConfig(cfg));
-    const schema = resource.schema ?? 'dbo';
-    const table = tableSql(resource);
     try {
-      if (opts.disableFk) await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
-      await pool.request().query(`IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = '${schema.replaceAll("'", "''")}') EXEC('CREATE SCHEMA ${quoteMssql(schema)}')`);
-      if (opts.dropExisting) {
-        await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NOT NULL DROP TABLE ${table}`);
-      }
-      if (opts.includeSchema && opts.columns?.length) {
-        const cols = opts.columns
-          .map((c) => `${quoteMssql(c.name)} ${c.type || inferSqlType(null, 'mssql')}`)
-          .join(', ');
-        await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NULL CREATE TABLE ${table} (${cols})`);
-      }
+      await prepareMssqlTargetOn(pool, resource, opts);
     } finally {
       await pool.close();
     }
@@ -248,38 +388,48 @@ export const mssqlAdapter: DbAdapter = {
 
   async beginLoad(cfg, resource, opts: LoadOpts) {
     const pool = await sql.connect(poolConfig(cfg));
-    const table = tableSql(resource);
     try {
-      if (opts.disableFk) {
-        await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
-      }
-      await pool.request().query('BEGIN TRANSACTION');
-      let finished = false;
-      const session: LoadSession = {
-        method: 'batched INSERT',
-        async writeBatch(rows) {
-          throwIfAborted(opts.signal);
-          await insertMssqlBatch(pool, table, rows, opts.signal);
-          return { rowsWritten: rows.length };
-        },
-        async finish() {
-          if (finished) return;
-          finished = true;
-          await pool.request().query('COMMIT');
-          await pool.close();
-        },
-        async abort() {
-          if (finished) return;
-          finished = true;
-          await pool.request().query('ROLLBACK').catch(() => undefined);
-          await pool.close().catch(() => undefined);
-        },
-      };
-      return session;
+      return await openMssqlLoadSession(pool, resource, opts, { close: true });
     } catch (error) {
       await pool.close().catch(() => undefined);
       throw error;
     }
+  },
+
+  async beginSourceJob(cfg, opts) {
+    const pool = await sql.connect(poolConfig(cfg));
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await pool.close().catch(() => undefined);
+    };
+    return {
+      readSchema: (resource) => readMssqlSchemaOn(pool, resource),
+      streamRows: (resource, streamOpts) => streamMssqlRows(pool, resource, streamOpts?.signal ?? opts?.signal),
+      finish: close,
+      abort: close,
+    };
+  },
+
+  async beginTargetJob(cfg, opts) {
+    const pool = await sql.connect(poolConfig(cfg));
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await pool.close().catch(() => undefined);
+    };
+    return {
+      prepareTarget: (resource, prepareOpts) => prepareMssqlTargetOn(pool, resource, prepareOpts),
+      writePacked: (batches) => writeMssqlPacked(pool, batches, opts),
+      beginLoad: (resource, loadOpts) => openMssqlLoadSession(pool, resource, loadOpts, { close: false }),
+      finish: close,
+      abort: async () => {
+        await pool.request().query('ROLLBACK').catch(() => undefined);
+        await close();
+      },
+    };
   },
 
   async listDatabases(cfg) {

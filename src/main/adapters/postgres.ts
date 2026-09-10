@@ -13,12 +13,18 @@ import {
   quoteIdent,
   throwIfAborted,
   toJsonValue,
+  type CloneJobOpts,
+  type CloneJobSession,
   type CloneOpts,
   type DbAdapter,
   type LoadOpts,
   type LoadSession,
+  type PackedWrite,
+  type PackedWriteResult,
   type PrepareOpts,
+  type SourceJobSession,
   type StreamOpts,
+  type TargetJobSession,
   type WriteOpts,
 } from './types';
 
@@ -254,7 +260,21 @@ async function copyableColumns(client: Client, resource: SyncResource): Promise<
  * @param opts - FK / abort / columns.
  * @returns Load session that COPY-ingests batches.
  */
-async function openLoadSession(client: Client, resource: SyncResource, opts: LoadOpts): Promise<LoadSession> {
+/**
+ * Opens a bulk-load session: one connection, one transaction, indexes dropped.
+ *
+ * @param client - Already-connected target client (owned by the session).
+ * @param resource - Destination table.
+ * @param opts - FK / abort / columns.
+ * @param sessionOpts - Whether to close the client on finish.
+ * @returns Load session that COPY-ingests batches.
+ */
+async function openLoadSession(
+  client: Client,
+  resource: SyncResource,
+  opts: LoadOpts,
+  sessionOpts: { close: boolean } = { close: true },
+): Promise<LoadSession> {
   const table = tableSql(resource);
   if (opts.disableFk) {
     await client.query('SET session_replication_role = replica');
@@ -278,7 +298,7 @@ async function openLoadSession(client: Client, resource: SyncResource, opts: Loa
       finished = true;
       await client.query('COMMIT');
       await restoreIndexes(client, restore);
-      await client.end();
+      if (sessionOpts.close) await client.end();
     },
     async abort() {
       if (finished) return;
@@ -288,9 +308,372 @@ async function openLoadSession(client: Client, resource: SyncResource, opts: Loa
       } catch {
         // Connection may already be dead.
       }
-      await client.end().catch(() => undefined);
+      if (sessionOpts.close) await client.end().catch(() => undefined);
     },
   };
+}
+
+/**
+ * CREATE SCHEMA / DROP / CREATE TABLE on an open pair. Returns index restore SQL.
+ *
+ * @param src - Source client.
+ * @param tgt - Target client.
+ * @param resource - Table.
+ * @param opts - Drop / schema flags.
+ * @returns Statements to recreate indexes after load when includeSchema.
+ */
+async function preparePostgresCloneTable(
+  src: Client,
+  tgt: Client,
+  resource: SyncResource,
+  opts: { dropExisting: boolean; includeSchema: boolean },
+): Promise<string[]> {
+  if (!opts.includeSchema) return [];
+  const table = tableSql(resource);
+  await tgt.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(resource.schema ?? 'public')}`);
+  if (opts.dropExisting) await tgt.query(`DROP TABLE IF EXISTS ${table} CASCADE`);
+  const restore = await readIndexRestoreSql(src, resource);
+  await tgt.query(await buildCreateTableSql(src, resource));
+  return restore;
+}
+
+/**
+ * Pipes COPY TO STDOUT into COPY FROM STDIN on already-open clients.
+ *
+ * @param src - Source client.
+ * @param tgt - Target client.
+ * @param resource - Table.
+ * @param opts - Abort, progress, and index restore SQL from prepare.
+ * @returns Rows written (counted from COPY text).
+ */
+async function copyPostgresLargeOn(
+  src: Client,
+  tgt: Client,
+  resource: SyncResource,
+  opts: {
+    signal?: AbortSignal;
+    onProgress?: (copied: number, total?: number) => void;
+    includeSchema: boolean;
+    restore: string[];
+  },
+): Promise<{ rowsWritten: number }> {
+  const table = tableSql(resource);
+  const cols = await copyableColumns(src, resource);
+  if (!cols.length) {
+    opts.onProgress?.(0, 0);
+    await restoreIndexes(tgt, opts.restore);
+    return { rowsWritten: 0 };
+  }
+  const colList = cols.map((c) => quoteIdent(c)).join(', ');
+  await tgt.query('BEGIN');
+  let restore = opts.restore;
+  try {
+    throwIfAborted(opts.signal);
+    if (!opts.includeSchema) {
+      restore = await suspendIndexes(tgt, resource);
+    }
+    let copied = 0;
+    const counter = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        for (let i = 0; i < chunk.length; i += 1) {
+          if (chunk[i] === 10) copied += 1;
+        }
+        opts.onProgress?.(copied);
+        cb(null, chunk);
+      },
+    });
+    const out = src.query(copyTo(`COPY ${table} (${colList}) TO STDOUT`));
+    const inn = tgt.query(copyFrom(`COPY ${table} (${colList}) FROM STDIN`));
+    const onAbort = () => {
+      out.destroy(abortError());
+      inn.destroy();
+      counter.destroy();
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      throwIfAborted(opts.signal);
+      await pipeline(out, counter, inn);
+    } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
+    }
+    await tgt.query('COMMIT');
+    await restoreIndexes(tgt, restore);
+    opts.onProgress?.(copied, copied);
+    return { rowsWritten: copied };
+  } catch (error) {
+    await tgt.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Writes packed small-table COPY groups with savepoints inside one transaction.
+ *
+ * @param tgt - Target client.
+ * @param batches - Per-table row groups.
+ * @param opts - Abort and continue-on-error.
+ * @returns Per-table results.
+ */
+async function writePostgresPacked(
+  tgt: Client,
+  batches: PackedWrite[],
+  opts: { signal?: AbortSignal; continueOnError?: boolean },
+): Promise<PackedWriteResult[]> {
+  const results: PackedWriteResult[] = [];
+  if (!batches.length) return results;
+  await tgt.query('BEGIN');
+  let sp = 0;
+  try {
+    for (const batch of batches) {
+      const name = `sp_${sp}`;
+      sp += 1;
+      try {
+        throwIfAborted(opts.signal);
+        await tgt.query(`SAVEPOINT ${name}`);
+        if (batch.rows.length) {
+          await copyRows(tgt, tableSql(batch.resource), Object.keys(batch.rows[0]), batch.rows);
+        }
+        await tgt.query(`RELEASE SAVEPOINT ${name}`);
+        results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
+      } catch (error) {
+        await tgt.query(`ROLLBACK TO SAVEPOINT ${name}`).catch(() => undefined);
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({ resource: batch.resource, rowsWritten: 0, error: message });
+        if (!opts.continueOnError) {
+          await tgt.query('ROLLBACK');
+          throw error;
+        }
+      }
+    }
+    await tgt.query('COMMIT');
+    return results;
+  } catch (error) {
+    await tgt.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Streams SELECT * on an open Postgres client without closing it.
+ *
+ * @param client - Open client.
+ * @param resource - Table.
+ * @param signal - Abort signal.
+ * @returns Row generator (driver values).
+ */
+async function* streamPostgresRows(
+  client: Client,
+  resource: SyncResource,
+  signal?: AbortSignal,
+): AsyncGenerator<Record<string, unknown>> {
+  const qs = new QueryStream(`SELECT * FROM ${tableSql(resource)}`, [], { batchSize: 5000 });
+  const stream = client.query(qs);
+  try {
+    for await (const row of stream as AsyncIterable<Record<string, unknown>>) {
+      throwIfAborted(signal);
+      yield row;
+    }
+  } finally {
+    stream.destroy();
+  }
+}
+
+/**
+ * Opens a same-engine Postgres clone job on one source + one target client.
+ *
+ * @param sourceCfg - Source config.
+ * @param targetCfg - Target config.
+ * @param opts - Job flags.
+ * @returns Clone session.
+ */
+async function openPostgresCloneJob(
+  sourceCfg: ConnectionConfig,
+  targetCfg: ConnectionConfig,
+  opts: CloneJobOpts,
+): Promise<CloneJobSession> {
+  const src = clientOf(sourceCfg);
+  const tgt = clientOf(targetCfg);
+  await src.connect();
+  await tgt.connect();
+  let closed = false;
+  const restoreByKey = new Map<string, string[]>();
+  try {
+    if (opts.disableFk) await tgt.query('SET session_replication_role = replica');
+
+    /**
+     * Ends both clients once.
+     */
+    const closeBoth = async () => {
+      if (closed) return;
+      closed = true;
+      await src.end().catch(() => undefined);
+      await tgt.end().catch(() => undefined);
+    };
+
+    /**
+     * Map key for restore SQL.
+     *
+     * @param resource - Table.
+     * @returns schema.name.
+     */
+    const keyOf = (resource: SyncResource) => `${resource.schema ?? 'public'}.${resource.name}`;
+
+    return {
+      packMethod: 'packed COPY',
+      largeMethod: 'streaming COPY',
+      async prepareTable(resource) {
+        throwIfAborted(opts.signal);
+        const restore = await preparePostgresCloneTable(src, tgt, resource, opts);
+        restoreByKey.set(keyOf(resource), restore);
+      },
+      streamRows(resource) {
+        return streamPostgresRows(src, resource, opts.signal);
+      },
+      async writePacked(batches) {
+        return writePostgresPacked(tgt, batches, opts);
+      },
+      async finalizeTables(resources) {
+        for (const resource of resources) {
+          const restore = restoreByKey.get(keyOf(resource)) ?? [];
+          if (restore.length) await restoreIndexes(tgt, restore);
+        }
+      },
+      async copyLarge(resource, copyOpts) {
+        throwIfAborted(opts.signal);
+        return copyPostgresLargeOn(src, tgt, resource, {
+          signal: opts.signal,
+          onProgress: copyOpts?.onProgress,
+          includeSchema: opts.includeSchema,
+          restore: restoreByKey.get(keyOf(resource)) ?? [],
+        });
+      },
+      finish: closeBoth,
+      abort: async () => {
+        await tgt.query('ROLLBACK').catch(() => undefined);
+        await closeBoth();
+      },
+    };
+  } catch (error) {
+    await src.end().catch(() => undefined);
+    await tgt.end().catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Reads column metadata on an open Postgres client.
+ *
+ * @param client - Open client.
+ * @param resource - Table.
+ * @returns Column list.
+ */
+async function readPostgresSchemaOn(client: Client, resource: SyncResource) {
+  const result = await client.query<{ column_name: string; data_type: string; is_nullable: string }>(
+    `SELECT column_name, data_type, is_nullable
+     FROM information_schema.columns
+     WHERE table_schema = $1 AND table_name = $2
+     ORDER BY ordinal_position`,
+    [resource.schema ?? 'public', resource.name],
+  );
+  return result.rows.map((r) => ({
+    name: r.column_name,
+    type: r.data_type,
+    nullable: r.is_nullable === 'YES',
+  }));
+}
+
+/**
+ * Mapper-path CREATE TABLE on an open client.
+ *
+ * @param client - Target client.
+ * @param resource - Table.
+ * @param opts - Prepare flags.
+ */
+async function preparePostgresTargetOn(client: Client, resource: SyncResource, opts: PrepareOpts): Promise<void> {
+  const schema = resource.schema ?? 'public';
+  const table = tableSql(resource);
+  if (opts.disableFk) {
+    await client.query('SET session_replication_role = replica');
+  }
+  await client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema)}`);
+  if (opts.dropExisting) {
+    await client.query(`DROP TABLE IF EXISTS ${table} CASCADE`);
+  }
+  if (opts.includeSchema && opts.columns?.length) {
+    const cols = opts.columns
+      .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'postgres')}`)
+      .join(', ');
+    await client.query(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
+  }
+}
+
+/**
+ * Opens a mapper-path source session.
+ *
+ * @param cfg - Source config.
+ * @param opts - Abort signal.
+ * @returns Source job session.
+ */
+async function openPostgresSourceJob(
+  cfg: ConnectionConfig,
+  opts?: { signal?: AbortSignal },
+): Promise<SourceJobSession> {
+  const client = clientOf(cfg);
+  await client.connect();
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await client.end().catch(() => undefined);
+  };
+  return {
+    readSchema: (resource) => readPostgresSchemaOn(client, resource),
+    async *streamRows(resource, streamOpts) {
+      for await (const row of streamPostgresRows(client, resource, streamOpts?.signal ?? opts?.signal)) {
+        const mapped: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+        yield mapped;
+      }
+    },
+    finish: close,
+    abort: close,
+  };
+}
+
+/**
+ * Opens a mapper-path target session.
+ *
+ * @param cfg - Target config.
+ * @param opts - Job flags.
+ * @returns Target job session.
+ */
+async function openPostgresTargetJob(cfg: ConnectionConfig, opts: CloneJobOpts): Promise<TargetJobSession> {
+  const client = clientOf(cfg);
+  await client.connect();
+  let closed = false;
+  try {
+    if (opts.disableFk) await client.query('SET session_replication_role = replica');
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await client.end().catch(() => undefined);
+    };
+    return {
+      prepareTarget: (resource, prepareOpts) => preparePostgresTargetOn(client, resource, prepareOpts),
+      writePacked: (batches) => writePostgresPacked(client, batches, opts),
+      async beginLoad(resource, loadOpts) {
+        return openLoadSession(client, resource, loadOpts, { close: false });
+      },
+      finish: close,
+      abort: async () => {
+        await client.query('ROLLBACK').catch(() => undefined);
+        await close();
+      },
+    };
+  } catch (error) {
+    await client.end().catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
@@ -308,75 +691,20 @@ async function clonePostgresTable(
   resource: SyncResource,
   opts: CloneOpts,
 ): Promise<{ rowsWritten: number }> {
-  const src = clientOf(sourceCfg);
-  const tgt = clientOf(targetCfg);
-  await src.connect();
-  await tgt.connect();
-  const table = tableSql(resource);
+  const session = await openPostgresCloneJob(sourceCfg, targetCfg, {
+    dropExisting: opts.dropExisting,
+    disableFk: opts.disableFk,
+    includeSchema: opts.includeSchema,
+    signal: opts.signal,
+  });
   try {
-    throwIfAborted(opts.signal);
-    if (opts.disableFk) await tgt.query('SET session_replication_role = replica');
-
-    let restore: string[] = [];
-    if (opts.includeSchema) {
-      await tgt.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(resource.schema ?? 'public')}`);
-      if (opts.dropExisting) await tgt.query(`DROP TABLE IF EXISTS ${table} CASCADE`);
-      restore = await readIndexRestoreSql(src, resource);
-      await tgt.query(await buildCreateTableSql(src, resource));
-    }
-
-    const countRes = await src.query<{ c: string | number }>(`SELECT COUNT(*)::bigint AS c FROM ${table}`);
-    const count = Number(countRes.rows[0]?.c ?? 0);
-    if (count === 0) {
-      await restoreIndexes(tgt, restore);
-      opts.onProgress?.(0, 0);
-      return { rowsWritten: 0 };
-    }
-
-    const cols = await copyableColumns(src, resource);
-    const colList = cols.map((c) => quoteIdent(c)).join(', ');
-    await tgt.query('BEGIN');
-    try {
-      throwIfAborted(opts.signal);
-      if (!opts.includeSchema) {
-        restore = await suspendIndexes(tgt, resource);
-      }
-      let copied = 0;
-      const counter = new Transform({
-        transform(chunk: Buffer, _enc, cb) {
-          for (let i = 0; i < chunk.length; i += 1) {
-            if (chunk[i] === 10) copied += 1;
-          }
-          opts.onProgress?.(copied, count);
-          cb(null, chunk);
-        },
-      });
-      const out = src.query(copyTo(`COPY ${table} (${colList}) TO STDOUT`));
-      const inn = tgt.query(copyFrom(`COPY ${table} (${colList}) FROM STDIN`));
-      const onAbort = () => {
-        out.destroy(abortError());
-        inn.destroy();
-        counter.destroy();
-      };
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
-      try {
-        throwIfAborted(opts.signal);
-        await pipeline(out, counter, inn);
-      } finally {
-        opts.signal?.removeEventListener('abort', onAbort);
-      }
-      await tgt.query('COMMIT');
-    } catch (error) {
-      await tgt.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    }
-
-    await restoreIndexes(tgt, restore);
-    opts.onProgress?.(count, count);
-    return { rowsWritten: count };
-  } finally {
-    await src.end().catch(() => undefined);
-    await tgt.end().catch(() => undefined);
+    await session.prepareTable(resource);
+    const stats = await session.copyLarge(resource, { onProgress: opts.onProgress ? (copied, total) => opts.onProgress?.(copied, total ?? copied) : undefined });
+    await session.finish();
+    return stats;
+  } catch (error) {
+    await session.abort().catch(() => undefined);
+    throw error;
   }
 }
 
@@ -428,19 +756,11 @@ export const postgresAdapter: DbAdapter = {
   async readSchema(cfg, resource) {
     const client = clientOf(cfg);
     await client.connect();
-    const result = await client.query<{ column_name: string; data_type: string; is_nullable: string }>(
-      `SELECT column_name, data_type, is_nullable
-       FROM information_schema.columns
-       WHERE table_schema = $1 AND table_name = $2
-       ORDER BY ordinal_position`,
-      [resource.schema ?? 'public', resource.name],
-    );
-    await client.end();
-    return result.rows.map((r) => ({
-      name: r.column_name,
-      type: r.data_type,
-      nullable: r.is_nullable === 'YES',
-    }));
+    try {
+      return await readPostgresSchemaOn(client, resource);
+    } finally {
+      await client.end();
+    }
   },
 
   async *streamRows(cfg, resource, opts?: StreamOpts) {
@@ -464,22 +784,8 @@ export const postgresAdapter: DbAdapter = {
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const client = clientOf(cfg);
     await client.connect();
-    const schema = resource.schema ?? 'public';
-    const table = tableSql(resource);
     try {
-      if (opts.disableFk) {
-        await client.query('SET session_replication_role = replica');
-      }
-      await client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(schema)}`);
-      if (opts.dropExisting) {
-        await client.query(`DROP TABLE IF EXISTS ${table} CASCADE`);
-      }
-      if (opts.includeSchema && opts.columns?.length) {
-        const cols = opts.columns
-          .map((c) => `${quoteIdent(c.name)} ${c.type || inferSqlType(null, 'postgres')}`)
-          .join(', ');
-        await client.query(`CREATE TABLE IF NOT EXISTS ${table} (${cols})`);
-      }
+      await preparePostgresTargetOn(client, resource, opts);
     } finally {
       await client.end();
     }
@@ -503,7 +809,7 @@ export const postgresAdapter: DbAdapter = {
     const client = clientOf(cfg);
     await client.connect();
     try {
-      return await openLoadSession(client, resource, opts);
+      return await openLoadSession(client, resource, opts, { close: true });
     } catch (error) {
       await client.end().catch(() => undefined);
       throw error;
@@ -512,6 +818,18 @@ export const postgresAdapter: DbAdapter = {
 
   async cloneResource(sourceCfg, targetCfg, resource, opts) {
     return clonePostgresTable(sourceCfg, targetCfg, resource, opts);
+  },
+
+  async beginCloneJob(sourceCfg, targetCfg, opts) {
+    return openPostgresCloneJob(sourceCfg, targetCfg, opts);
+  },
+
+  async beginSourceJob(cfg, opts) {
+    return openPostgresSourceJob(cfg, opts);
+  },
+
+  async beginTargetJob(cfg, opts) {
+    return openPostgresTargetJob(cfg, opts);
   },
 
   async listDatabases(cfg) {

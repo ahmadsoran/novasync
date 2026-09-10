@@ -1,4 +1,5 @@
-import { abortError, throwIfAborted } from '../adapters/types';
+import type { SyncResource } from '@shared/types';
+import { abortError, throwIfAborted, type PackedWrite } from '../adapters/types';
 
 /** Rows per target write. Large enough for COPY / LOAD DATA, small enough for RAM. */
 export const WRITE_BATCH = 5_000;
@@ -7,6 +8,88 @@ export const WRITE_BATCH = 5_000;
 export const QUEUE_DEPTH = 2;
 
 type Row = Record<string, unknown>;
+
+/**
+ * True when introspection says this table is smaller than one write batch.
+ * Unknown counts are treated as large so we stream instead of buffering.
+ *
+ * @param resource - Table with optional `rows` estimate.
+ * @param batchSize - Small-table cutoff; defaults to {@link WRITE_BATCH}.
+ * @returns Whether the table should enter the cross-table pack.
+ */
+export function isSmallTable(resource: { rows?: number }, batchSize = WRITE_BATCH): boolean {
+  const n = resource.rows;
+  if (n == null || n < 0) return false;
+  return n < batchSize;
+}
+
+/**
+ * Buffers small-table row groups until they sum to one write batch.
+ */
+export class TablePack {
+  private groups: PackedWrite[] = [];
+  private count = 0;
+
+  /**
+   * Rows currently buffered and not yet flushed.
+   */
+  get size(): number {
+    return this.count;
+  }
+
+  /**
+   * Appends one table's rows. When the pack reaches `batchSize`, returns every
+   * buffered group (including this one) and clears; otherwise returns null.
+   *
+   * @param resource - Table these rows belong to.
+   * @param rows - Rows already read from that table.
+   * @param batchSize - Flush threshold; defaults to {@link WRITE_BATCH}.
+   * @returns Groups to write, or `null` when still accumulating.
+   */
+  push(resource: SyncResource, rows: Row[], batchSize = WRITE_BATCH): PackedWrite[] | null {
+    if (!rows.length) return this.count >= batchSize ? this.take() : null;
+    this.groups.push({ resource, rows });
+    this.count += rows.length;
+    if (this.count >= batchSize) return this.take();
+    return null;
+  }
+
+  /**
+   * Removes and returns every buffered group.
+   *
+   * @returns Packed writes; empty when nothing is buffered.
+   */
+  take(): PackedWrite[] {
+    const out = this.groups;
+    this.groups = [];
+    this.count = 0;
+    return out;
+  }
+}
+
+/**
+ * Reads up to `limit` rows. If the source has more, returns the rest iterator
+ * so a misclassified "small" table can switch to chunked writes.
+ *
+ * @param source - Row iterable.
+ * @param limit - Max rows to buffer (one write batch).
+ * @returns Buffered rows plus leftover iterator when the table is actually large.
+ */
+export async function collectUpTo(
+  source: AsyncIterable<Row>,
+  limit: number,
+): Promise<{ rows: Row[]; rest: AsyncIterable<Row> | null }> {
+  const iterator = source[Symbol.asyncIterator]();
+  const rows: Row[] = [];
+  while (rows.length < limit) {
+    const next = await iterator.next();
+    if (next.done) return { rows, rest: null };
+    rows.push(next.value);
+  }
+  const peek = await iterator.next();
+  if (peek.done) return { rows, rest: null };
+  return { rows, rest: prependRows([peek.value], iterator) };
+}
 
 /**
  * Copies an async row stream into `writeBatch` using a bounded in-memory queue

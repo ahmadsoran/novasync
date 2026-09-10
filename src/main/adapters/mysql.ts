@@ -10,12 +10,18 @@ import {
   quoteIdent,
   throwIfAborted,
   toJsonValue,
+  type CloneJobOpts,
+  type CloneJobSession,
   type CloneOpts,
   type DbAdapter,
   type LoadOpts,
   type LoadSession,
+  type PackedWrite,
+  type PackedWriteResult,
   type PrepareOpts,
+  type SourceJobSession,
   type StreamOpts,
+  type TargetJobSession,
   type WriteOpts,
 } from './types';
 
@@ -396,80 +402,421 @@ async function cloneMysqlTable(
   resource: SyncResource,
   opts: CloneOpts,
 ): Promise<{ rowsWritten: number }> {
+  const session = await openMysqlCloneJob(sourceCfg, targetCfg, {
+    dropExisting: opts.dropExisting,
+    disableFk: opts.disableFk,
+    includeSchema: opts.includeSchema,
+    signal: opts.signal,
+  });
+  try {
+    await session.prepareTable(resource);
+    const stats = await session.copyLarge(resource, {
+      onProgress: opts.onProgress
+        ? (copied, total) => opts.onProgress?.(copied, total ?? copied)
+        : undefined,
+    });
+    await session.finish();
+    return stats;
+  } catch (error) {
+    await session.abort().catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Prepares a MySQL destination table from SHOW CREATE TABLE on an open pair.
+ *
+ * @param src - Shared source connection.
+ * @param tgt - Shared target connection.
+ * @param resource - Table to create.
+ * @param opts - Drop / schema flags.
+ * @returns FK restore statements stripped from CREATE TABLE.
+ */
+async function prepareMysqlCloneTable(
+  src: mysql.Connection,
+  tgt: mysql.Connection,
+  resource: SyncResource,
+  opts: { dropExisting: boolean; includeSchema: boolean },
+): Promise<string[]> {
+  const tableSql = q(resource.name);
+  if (!opts.includeSchema) return [];
+  const [createRows] = await src.query(`SHOW CREATE TABLE ${tableSql}`);
+  const createRow = (createRows as Record<string, unknown>[])[0];
+  if (!createRow) {
+    throw new Error(`SHOW CREATE TABLE returned no DDL for ${resource.name}`);
+  }
+  const ddl = col(createRow, 'Create Table', 'Create View');
+  if (!ddl) {
+    throw new Error(`Could not read CREATE TABLE for ${resource.name}`);
+  }
+  if (opts.dropExisting) {
+    await tgt.query(`DROP TABLE IF EXISTS ${tableSql}`);
+  }
+  const stripped = stripForeignKeys(ddl);
+  const createSql = opts.dropExisting
+    ? stripped.sql
+    : stripped.sql.replace(/^CREATE TABLE/, 'CREATE TABLE IF NOT EXISTS');
+  await tgt.query(createSql);
+  return stripped.fkStatements;
+}
+
+/**
+ * Bulk-copies a large MySQL table on already-open connections (no connect/end).
+ *
+ * @param src - Shared source connection.
+ * @param tgt - Shared target connection.
+ * @param resource - Table to copy.
+ * @param opts - Abort, progress, and whether LOAD DATA is available.
+ * @returns Rows written.
+ */
+async function copyMysqlLargeOn(
+  src: mysql.Connection,
+  tgt: mysql.Connection,
+  resource: SyncResource,
+  opts: {
+    signal?: AbortSignal;
+    onProgress?: (copied: number, total?: number) => void;
+    useLoad: boolean;
+    suspendIndexes: boolean;
+    fkStatements?: string[];
+  },
+): Promise<{ rowsWritten: number }> {
+  const tableSql = q(resource.name);
+  const restore = opts.suspendIndexes ? await suspendMysqlIndexes(tgt, resource.name) : [];
+  const fk = opts.fkStatements ?? [];
+  await tgt.query('START TRANSACTION');
+  const writer = createMysqlWriter(tgt, tableSql, { signal: opts.signal, useLoad: opts.useLoad });
+  let copied = 0;
+  let batch: Record<string, unknown>[] = [];
+  try {
+    for await (const row of streamSelect(src, `SELECT * FROM ${tableSql}`, opts.signal)) {
+      batch.push(row);
+      if (batch.length >= 5000) {
+        await writer.writeBatch(batch);
+        copied += batch.length;
+        opts.onProgress?.(copied);
+        batch = [];
+      }
+    }
+    if (batch.length) {
+      await writer.writeBatch(batch);
+      copied += batch.length;
+      opts.onProgress?.(copied);
+    }
+    await tgt.query('COMMIT');
+  } catch (error) {
+    await tgt.query('ROLLBACK').catch(() => undefined);
+    await restoreMysqlIndexes(tgt, [...restore, ...fk]).catch(() => undefined);
+    throw error;
+  }
+  await restoreMysqlIndexes(tgt, [...restore, ...fk]);
+  opts.onProgress?.(copied, copied);
+  return { rowsWritten: copied };
+}
+
+/**
+ * Writes packed small-table INSERT groups on an open target connection.
+ * MySQL DDL already committed; this transaction is DML only, with savepoints.
+ *
+ * @param tgt - Shared target connection.
+ * @param batches - Per-table row groups.
+ * @param opts - Abort and continue-on-error.
+ * @returns Per-table results.
+ */
+async function writeMysqlPacked(
+  tgt: mysql.Connection,
+  batches: PackedWrite[],
+  opts: { signal?: AbortSignal; continueOnError?: boolean },
+): Promise<PackedWriteResult[]> {
+  const results: PackedWriteResult[] = [];
+  if (!batches.length) return results;
+  await tgt.query('START TRANSACTION');
+  let sp = 0;
+  try {
+    for (const batch of batches) {
+      const name = `sp_${sp}`;
+      sp += 1;
+      try {
+        throwIfAborted(opts.signal);
+        await tgt.query(`SAVEPOINT ${name}`);
+        if (batch.rows.length) {
+          await insertBatch(tgt, q(batch.resource.name), batch.rows, opts.signal);
+        }
+        await tgt.query(`RELEASE SAVEPOINT ${name}`);
+        results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
+      } catch (error) {
+        await tgt.query(`ROLLBACK TO SAVEPOINT ${name}`).catch(() => undefined);
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({ resource: batch.resource, rowsWritten: 0, error: message });
+        if (!opts.continueOnError) {
+          await tgt.query('ROLLBACK');
+          throw error;
+        }
+      }
+    }
+    await tgt.query('COMMIT');
+    return results;
+  } catch (error) {
+    await tgt.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Opens a same-engine MySQL clone job: one source + one target connection.
+ *
+ * @param sourceCfg - Source config.
+ * @param targetCfg - Target config.
+ * @param opts - Job flags.
+ * @returns Clone session.
+ */
+async function openMysqlCloneJob(
+  sourceCfg: ConnectionConfig,
+  targetCfg: ConnectionConfig,
+  opts: CloneJobOpts,
+): Promise<CloneJobSession> {
   const src = await connect(sourceCfg);
   const tgt = await connect(targetCfg, { localInfile: true });
-  const tableSql = q(resource.name);
+  let closed = false;
+  const fkByTable = new Map<string, string[]>();
   try {
     if (opts.disableFk) {
       await tgt.query('SET FOREIGN_KEY_CHECKS = 0');
       await tgt.query('SET UNIQUE_CHECKS = 0');
     }
-
-    let fkStatements: string[] = [];
-    if (opts.includeSchema) {
-      const [createRows] = await src.query(`SHOW CREATE TABLE ${tableSql}`);
-      const createRow = (createRows as Record<string, unknown>[])[0];
-      if (!createRow) {
-        throw new Error(`SHOW CREATE TABLE returned no DDL for ${resource.name}`);
-      }
-      const ddl = col(createRow, 'Create Table', 'Create View');
-      if (!ddl) {
-        throw new Error(`Could not read CREATE TABLE for ${resource.name}`);
-      }
-      if (opts.dropExisting) {
-        await tgt.query(`DROP TABLE IF EXISTS ${tableSql}`);
-      }
-      const stripped = stripForeignKeys(ddl);
-      fkStatements = stripped.fkStatements;
-      const createSql = opts.dropExisting ? stripped.sql : stripped.sql.replace(/^CREATE TABLE/, 'CREATE TABLE IF NOT EXISTS');
-      await tgt.query(createSql);
-    }
-
-    const restore = await suspendMysqlIndexes(tgt, resource.name);
     const useLoad = await mysqlAllowsLocalInfile(tgt);
-    await tgt.query('START TRANSACTION');
 
-    const [countRows] = await src.query(`SELECT COUNT(*) AS c FROM ${tableSql}`);
-    const count = Number((countRows as Array<{ c: number }>)[0]?.c ?? 0);
-    if (count === 0) {
-      await tgt.query('COMMIT');
-      await restoreMysqlIndexes(tgt, [...restore, ...fkStatements]);
-      opts.onProgress?.(0, 0);
-      return { rowsWritten: 0 };
-    }
+    /**
+     * Ends both connections once.
+     */
+    const closeBoth = async () => {
+      if (closed) return;
+      closed = true;
+      await src.end().catch(() => undefined);
+      await tgt.end().catch(() => undefined);
+    };
 
-    const writer = createMysqlWriter(tgt, tableSql, { signal: opts.signal, useLoad });
-    let copied = 0;
-    let batch: Record<string, unknown>[] = [];
-    try {
-      for await (const row of streamSelect(src, `SELECT * FROM ${tableSql}`, opts.signal)) {
-        batch.push(row);
-        if (batch.length >= 5000) {
-          await writer.writeBatch(batch);
-          copied += batch.length;
-          opts.onProgress?.(copied, count);
-          batch = [];
+    return {
+      packMethod: 'packed INSERT',
+      largeMethod: useLoad ? 'LOAD DATA' : 'batched INSERT',
+      async prepareTable(resource) {
+        throwIfAborted(opts.signal);
+        const fk = await prepareMysqlCloneTable(src, tgt, resource, opts);
+        fkByTable.set(resource.name, fk);
+      },
+      streamRows(resource) {
+        return streamSelect(src, `SELECT * FROM ${q(resource.name)}`, opts.signal);
+      },
+      async writePacked(batches) {
+        return writeMysqlPacked(tgt, batches, opts);
+      },
+      async finalizeTables(resources) {
+        for (const resource of resources) {
+          const fk = fkByTable.get(resource.name) ?? [];
+          if (fk.length) await restoreMysqlIndexes(tgt, fk);
         }
-      }
-      if (batch.length) {
-        await writer.writeBatch(batch);
-        copied += batch.length;
-        opts.onProgress?.(copied, count);
-      }
-      await tgt.query('COMMIT');
-    } catch (error) {
-      await tgt.query('ROLLBACK').catch(() => undefined);
-      await restoreMysqlIndexes(tgt, [...restore, ...fkStatements]).catch(() => undefined);
-      throw error;
-    }
-
-    await restoreMysqlIndexes(tgt, [...restore, ...fkStatements]);
-    opts.onProgress?.(copied, count);
-    return { rowsWritten: copied };
-  } finally {
-    await src.end();
-    await tgt.end();
+      },
+      async copyLarge(resource, copyOpts) {
+        throwIfAborted(opts.signal);
+        return copyMysqlLargeOn(src, tgt, resource, {
+          signal: opts.signal,
+          onProgress: copyOpts?.onProgress,
+          useLoad,
+          suspendIndexes: true,
+          fkStatements: fkByTable.get(resource.name),
+        });
+      },
+      async finish() {
+        await closeBoth();
+      },
+      async abort() {
+        await tgt.query('ROLLBACK').catch(() => undefined);
+        await closeBoth();
+      },
+    };
+  } catch (error) {
+    await src.end().catch(() => undefined);
+    await tgt.end().catch(() => undefined);
+    throw error;
   }
+}
+
+/**
+ * Opens a mapper-path source session on one MySQL connection.
+ *
+ * @param cfg - Source config.
+ * @param opts - Abort signal.
+ * @returns Source job session.
+ */
+async function openMysqlSourceJob(
+  cfg: ConnectionConfig,
+  opts?: { signal?: AbortSignal },
+): Promise<SourceJobSession> {
+  const conn = await connect(cfg);
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await conn.end().catch(() => undefined);
+  };
+  return {
+    async readSchema(resource) {
+      return readMysqlSchemaOn(conn, resource);
+    },
+    async *streamRows(resource, streamOpts) {
+      for await (const row of streamSelect(conn, `SELECT * FROM ${q(resource.name)}`, streamOpts?.signal ?? opts?.signal)) {
+        const mapped: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
+        yield mapped;
+      }
+    },
+    finish: close,
+    abort: close,
+  };
+}
+
+/**
+ * Reads column metadata on an open MySQL connection.
+ *
+ * @param conn - Open connection.
+ * @param resource - Table.
+ * @returns Column list.
+ */
+async function readMysqlSchemaOn(conn: mysql.Connection, resource: SyncResource): Promise<ColumnOrField[]> {
+  const [rows] = await conn.query(
+    `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+     ORDER BY ORDINAL_POSITION`,
+    [resource.name],
+  );
+  return (rows as Record<string, unknown>[])
+    .map((r) => {
+      const name = col(r, 'COLUMN_NAME', 'column_name', 'Field');
+      const type = col(r, 'COLUMN_TYPE', 'column_type', 'Type');
+      const nullable = col(r, 'IS_NULLABLE', 'is_nullable', 'Null');
+      return {
+        name,
+        type,
+        nullable: nullable.toUpperCase() !== 'NO',
+      };
+    })
+    .filter((c) => c.name);
+}
+
+/**
+ * Prepares a mapper-path MySQL table on an open connection.
+ *
+ * @param conn - Target connection.
+ * @param resource - Destination table.
+ * @param opts - Drop / column flags.
+ */
+async function prepareMysqlTargetOn(
+  conn: mysql.Connection,
+  resource: SyncResource,
+  opts: PrepareOpts,
+): Promise<void> {
+  const tableSql = q(resource.name);
+  if (opts.disableFk) await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+  if (opts.dropExisting) await conn.query(`DROP TABLE IF EXISTS ${tableSql}`);
+  if (opts.includeSchema && opts.columns?.length) {
+    const cols = opts.columns.map(mysqlColumnDef).filter(Boolean).join(', ');
+    if (!cols) {
+      throw new Error(`No valid columns to create table ${resource.name}`);
+    }
+    await conn.query(`CREATE TABLE IF NOT EXISTS ${tableSql} (${cols})`);
+  }
+}
+
+/**
+ * Opens a mapper-path target session on one MySQL connection.
+ *
+ * @param cfg - Target config.
+ * @param opts - Job flags.
+ * @returns Target job session.
+ */
+async function openMysqlTargetJob(cfg: ConnectionConfig, opts: CloneJobOpts): Promise<TargetJobSession> {
+  const conn = await connect(cfg, { localInfile: true });
+  let closed = false;
+  try {
+    if (opts.disableFk) {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+      await conn.query('SET UNIQUE_CHECKS = 0');
+    }
+    const useLoad = await mysqlAllowsLocalInfile(conn);
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await conn.end().catch(() => undefined);
+    };
+    return {
+      prepareTarget: (resource, prepareOpts) => prepareMysqlTargetOn(conn, resource, prepareOpts),
+      writePacked: (batches) => writeMysqlPacked(conn, batches, opts),
+      async beginLoad(resource, loadOpts) {
+        return openMysqlLoadSession(conn, resource, loadOpts, { close: false, useLoad });
+      },
+      finish: close,
+      abort: async () => {
+        await conn.query('ROLLBACK').catch(() => undefined);
+        await close();
+      },
+    };
+  } catch (error) {
+    await conn.end().catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Opens a LOAD DATA / INSERT session on an already-connected handle.
+ *
+ * @param conn - Target connection.
+ * @param resource - Destination table.
+ * @param opts - Load options.
+ * @param sessionOpts - Whether to close the connection on finish, and LOAD DATA probe.
+ * @returns Load session.
+ */
+async function openMysqlLoadSession(
+  conn: mysql.Connection,
+  resource: SyncResource,
+  opts: LoadOpts,
+  sessionOpts: { close: boolean; useLoad?: boolean },
+): Promise<LoadSession> {
+  const tableSql = q(resource.name);
+  if (opts.disableFk) {
+    await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+    await conn.query('SET UNIQUE_CHECKS = 0');
+  }
+  const restore = await suspendMysqlIndexes(conn, resource.name);
+  const useLoad = sessionOpts.useLoad ?? (await mysqlAllowsLocalInfile(conn));
+  await conn.query('START TRANSACTION');
+  const writer = createMysqlWriter(
+    conn,
+    tableSql,
+    { signal: opts.signal, useLoad },
+    opts.columns?.map((c) => c.name).filter(Boolean),
+  );
+  let finished = false;
+  return {
+    get method() {
+      return writer.method();
+    },
+    writeBatch: writer.writeBatch,
+    async finish() {
+      if (finished) return;
+      finished = true;
+      await conn.query('COMMIT');
+      await restoreMysqlIndexes(conn, restore);
+      if (sessionOpts.close) await conn.end();
+    },
+    async abort() {
+      if (finished) return;
+      finished = true;
+      await conn.query('ROLLBACK').catch(() => undefined);
+      await restoreMysqlIndexes(conn, restore).catch(() => undefined);
+      if (sessionOpts.close) await conn.end().catch(() => undefined);
+    },
+  };
 }
 
 /**
@@ -509,25 +856,7 @@ export const mysqlAdapter: DbAdapter = {
   async readSchema(cfg, resource) {
     const conn = await connect(cfg);
     try {
-      const [rows] = await conn.query(
-        `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE
-         FROM information_schema.COLUMNS
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-         ORDER BY ORDINAL_POSITION`,
-        [resource.name],
-      );
-      return (rows as Record<string, unknown>[])
-        .map((r) => {
-          const name = col(r, 'COLUMN_NAME', 'column_name', 'Field');
-          const type = col(r, 'COLUMN_TYPE', 'column_type', 'Type');
-          const nullable = col(r, 'IS_NULLABLE', 'is_nullable', 'Null');
-          return {
-            name,
-            type,
-            nullable: nullable.toUpperCase() !== 'NO',
-          };
-        })
-        .filter((c) => c.name);
+      return await readMysqlSchemaOn(conn, resource);
     } finally {
       await conn.end();
     }
@@ -548,17 +877,8 @@ export const mysqlAdapter: DbAdapter = {
 
   async prepareTarget(cfg, resource, opts: PrepareOpts) {
     const conn = await connect(cfg);
-    const tableSql = q(resource.name);
     try {
-      if (opts.disableFk) await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-      if (opts.dropExisting) await conn.query(`DROP TABLE IF EXISTS ${tableSql}`);
-      if (opts.includeSchema && opts.columns?.length) {
-        const cols = opts.columns.map(mysqlColumnDef).filter(Boolean).join(', ');
-        if (!cols) {
-          throw new Error(`No valid columns to create table ${resource.name}`);
-        }
-        await conn.query(`CREATE TABLE IF NOT EXISTS ${tableSql} (${cols})`);
-      }
+      await prepareMysqlTargetOn(conn, resource, opts);
     } finally {
       await conn.end();
     }
@@ -579,43 +899,8 @@ export const mysqlAdapter: DbAdapter = {
 
   async beginLoad(cfg, resource, opts: LoadOpts) {
     const conn = await connect(cfg, { localInfile: true });
-    const tableSql = q(resource.name);
     try {
-      if (opts.disableFk) {
-        await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-        await conn.query('SET UNIQUE_CHECKS = 0');
-      }
-      const restore = await suspendMysqlIndexes(conn, resource.name);
-      const useLoad = await mysqlAllowsLocalInfile(conn);
-      await conn.query('START TRANSACTION');
-      const writer = createMysqlWriter(
-        conn,
-        tableSql,
-        { signal: opts.signal, useLoad },
-        opts.columns?.map((c) => c.name).filter(Boolean),
-      );
-      let finished = false;
-      return {
-        get method() {
-          return writer.method();
-        },
-        writeBatch: writer.writeBatch,
-        async finish() {
-          if (finished) return;
-          finished = true;
-          await conn.query('COMMIT');
-          await restoreMysqlIndexes(conn, restore);
-          await conn.end();
-        },
-        async abort() {
-          if (finished) return;
-          finished = true;
-          await conn.query('ROLLBACK').catch(() => undefined);
-          // MySQL DDL auto-commits, so dropped indexes are not rolled back with the data.
-          await restoreMysqlIndexes(conn, restore).catch(() => undefined);
-          await conn.end().catch(() => undefined);
-        },
-      } satisfies LoadSession;
+      return await openMysqlLoadSession(conn, resource, opts, { close: true });
     } catch (error) {
       await conn.end().catch(() => undefined);
       throw error;
@@ -624,6 +909,18 @@ export const mysqlAdapter: DbAdapter = {
 
   async cloneResource(sourceCfg, targetCfg, resource, opts) {
     return cloneMysqlTable(sourceCfg, targetCfg, resource, opts);
+  },
+
+  async beginCloneJob(sourceCfg, targetCfg, opts) {
+    return openMysqlCloneJob(sourceCfg, targetCfg, opts);
+  },
+
+  async beginSourceJob(cfg, opts) {
+    return openMysqlSourceJob(cfg, opts);
+  },
+
+  async beginTargetJob(cfg, opts) {
+    return openMysqlTargetJob(cfg, opts);
   },
 
   async listDatabases(cfg) {
