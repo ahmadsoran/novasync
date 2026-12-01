@@ -17,7 +17,7 @@ jobs:
         include:
           - os: macos-latest
             script: make:mac
-          - os: windows-latest
+          - os: windows-2022
             script: make:win
           - os: ubuntu-latest
             script: make:linux
