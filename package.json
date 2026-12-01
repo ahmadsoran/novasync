@@ -1,7 +1,7 @@
 {
   "name": "novasync",
   "productName": "NovaSync",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Sync cloud databases down to your local machine.",
   "author": "NovaSync",
   "license": "MIT",
