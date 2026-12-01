@@ -48,6 +48,25 @@ function copyNativeModule(moduleName, projectRoot, destRoot, seen = new Set()) {
   }
 }
 
+/**
+ * Fixes electron-installer-redhat's `%install` copy path on RPM 4.20+ (e.g. modern
+ * `ubuntu-latest` / Fedora), where `%install` executes inside `BUILD/<name>-build`
+ * instead of `BUILD/`, making the relative `usr/*` glob fail.
+ *
+ * @param {string} projectRoot - Project root that owns `node_modules`.
+ * @returns {void}
+ */
+function patchRpmSpecTemplate(projectRoot) {
+  const specPath = path.join(projectRoot, 'node_modules', 'electron-installer-redhat', 'resources', 'spec.ejs');
+  if (!fs.existsSync(specPath)) return;
+  const spec = fs.readFileSync(specPath, 'utf8');
+  const broken = '%> usr/* %{buildroot}/usr/';
+  const fixed = '%> "%{_topdir}"/BUILD/usr/* %{buildroot}/usr/';
+  if (spec.includes(broken) && !spec.includes(fixed)) {
+    fs.writeFileSync(specPath, spec.replace(broken, fixed), 'utf8');
+  }
+}
+
 /** @type {import('@electron-forge/shared-types').ForgeConfig} */
 module.exports = {
   packagerConfig: {
@@ -60,6 +79,14 @@ module.exports = {
     extraResource: [path.resolve(__dirname, 'assets/icons')],
   },
   hooks: {
+    /**
+     * Patches the bundled RPM spec template before Linux makers package the app.
+     *
+     * @returns {Promise<void>}
+     */
+    preMake: async () => {
+      patchRpmSpecTemplate(__dirname);
+    },
     /**
      * Copies webpack-external native modules into the staged app before
      * electron-rebuild runs against that folder.
