@@ -1,11 +1,17 @@
 import type { SyncResource } from '@shared/types';
-import { abortError, throwIfAborted, type PackedWrite } from '../adapters/types';
+import { abortError, raceAbort, throwIfAborted, type PackedWrite } from '../adapters/types';
 
-/** Rows per target write. Large enough for COPY / LOAD DATA, small enough for RAM. */
+/** Small-table cutoff and packed flush threshold. */
 export const WRITE_BATCH = 5_000;
 
+/** Max rows per streaming target write batch. */
+export const LARGE_WRITE_BATCH = 20_000;
+
+/** Soft byte budget per streaming batch (flushes early on wide JSON/BLOB rows). */
+export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+
 /** Max in-flight write batches. Producer blocks when the queue is full. */
-export const QUEUE_DEPTH = 2;
+export const QUEUE_DEPTH = 4;
 
 type Row = Record<string, unknown>;
 
@@ -78,17 +84,24 @@ export class TablePack {
 export async function collectUpTo(
   source: AsyncIterable<Row>,
   limit: number,
+  signal?: AbortSignal,
 ): Promise<{ rows: Row[]; rest: AsyncIterable<Row> | null }> {
+  throwIfAborted(signal);
   const iterator = source[Symbol.asyncIterator]();
   const rows: Row[] = [];
-  while (rows.length < limit) {
-    const next = await iterator.next();
-    if (next.done) return { rows, rest: null };
-    rows.push(next.value);
+  try {
+    while (rows.length < limit) {
+      const next = await raceAbort(iterator.next(), signal);
+      if (next.done) return { rows, rest: null };
+      rows.push(next.value);
+    }
+    const peek = await raceAbort(iterator.next(), signal);
+    if (peek.done) return { rows, rest: null };
+    return { rows, rest: prependRows([peek.value], iterator) };
+  } catch (error) {
+    await iterator.return?.().catch(() => undefined);
+    throw error;
   }
-  const peek = await iterator.next();
-  if (peek.done) return { rows, rest: null };
-  return { rows, rest: prependRows([peek.value], iterator) };
 }
 
 /**
@@ -99,8 +112,11 @@ export async function collectUpTo(
  * @param args.writeBatch - Target bulk write for one batch.
  * @param args.onProgress - Called after each successful write with total copied.
  * @param args.signal - Optional cancel signal.
- * @param args.batchSize - Rows per write; defaults to {@link WRITE_BATCH}.
+ * @param args.batchSize - Max rows per write; defaults to {@link LARGE_WRITE_BATCH}.
+ * @param args.maxBatchBytes - Soft byte limit per write; defaults to {@link MAX_BATCH_BYTES}.
  * @param args.queueDepth - Max queued batches; defaults to {@link QUEUE_DEPTH}.
+ * @param args.consumeWith - Optional wrapper called after the first batch (or EOF) arrives,
+ *   useful for acquiring a target lock and opening a lazy write session while reads buffer.
  * @returns Total rows handed to `writeBatch`.
  * @throws AbortError when the job is cancelled; also rethrows writer/reader errors.
  */
@@ -110,9 +126,16 @@ export async function runCopyPipeline(args: {
   onProgress?: (copied: number) => void;
   signal?: AbortSignal;
   batchSize?: number;
+  maxBatchBytes?: number;
   queueDepth?: number;
+  consumeWith?: (
+    firstBatch: Row[] | undefined,
+    drain: (writeBatch: (rows: Row[]) => Promise<unknown>) => Promise<void>,
+  ) => Promise<void>;
 }): Promise<number> {
-  const batchSize = args.batchSize ?? WRITE_BATCH;
+  throwIfAborted(args.signal);
+  const batchSize = args.batchSize ?? LARGE_WRITE_BATCH;
+  const maxBatchBytes = args.maxBatchBytes ?? MAX_BATCH_BYTES;
   const queue = new BoundedQueue<Row[]>(args.queueDepth ?? QUEUE_DEPTH);
   let copied = 0;
 
@@ -121,27 +144,54 @@ export async function runCopyPipeline(args: {
 
   const produce = async () => {
     let batch: Row[] = [];
-    for await (const row of args.source) {
-      throwIfAborted(args.signal);
-      batch.push(row);
-      if (batch.length >= batchSize) {
-        await queue.enqueue(batch);
-        batch = [];
+    let batchBytes = 0;
+    const iterator = args.source[Symbol.asyncIterator]();
+    try {
+      while (true) {
+        const step = await raceAbort(iterator.next(), args.signal);
+        if (step.done) break;
+        const row = step.value;
+        throwIfAborted(args.signal);
+        batch.push(row);
+        batchBytes += estimateRowBytes(row);
+        if (batch.length >= batchSize || batchBytes >= maxBatchBytes) {
+          await queue.enqueue(batch);
+          batch = [];
+          batchBytes = 0;
+        }
       }
+      if (batch.length) await queue.enqueue(batch);
+      queue.close();
+    } catch (error) {
+      await iterator.return?.().catch(() => undefined);
+      throw error;
     }
-    if (batch.length) await queue.enqueue(batch);
-    queue.close();
   };
 
-  const consume = async () => {
+  const drain = async (writeBatch: (rows: Row[]) => Promise<unknown>, first?: Row[]) => {
+    if (first) {
+      throwIfAborted(args.signal);
+      await writeBatch(first);
+      copied += first.length;
+      args.onProgress?.(copied);
+    }
     while (true) {
       const batch = await queue.dequeue();
       if (!batch) break;
       throwIfAborted(args.signal);
-      await args.writeBatch(batch);
+      await writeBatch(batch);
       copied += batch.length;
       args.onProgress?.(copied);
     }
+  };
+
+  const consume = async () => {
+    if (args.consumeWith) {
+      const first = await queue.dequeue();
+      await args.consumeWith(first, (writeBatch) => drain(writeBatch, first));
+      return;
+    }
+    await drain(args.writeBatch);
   };
 
   let firstError: unknown;
@@ -167,6 +217,50 @@ export async function runCopyPipeline(args: {
   } finally {
     args.signal?.removeEventListener('abort', onAbort);
   }
+}
+
+/**
+ * Creates a FIFO async mutex for serializing access to single-writer local
+ * targets (SQLite, DuckDB) while multiple source readers buffer ahead.
+ *
+ * @returns Lock wrapper `withLock(fn)`.
+ */
+export function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+}
+
+/**
+ * Fast heuristic byte-size estimate for one mapped row so wide JSON/BLOB tables
+ * flush before ballooning V8 heap or hitting target packet caps.
+ *
+ * @param row - Mapped row record.
+ * @returns Approximate serialized byte size.
+ */
+function estimateRowBytes(row: Row): number {
+  let bytes = 64;
+  for (const key in row) {
+    const value = row[key];
+    bytes += key.length + 8;
+    if (value == null) continue;
+    if (typeof value === 'string') {
+      bytes += value.length * 2;
+    } else if (typeof value === 'object') {
+      if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) {
+        bytes += value.byteLength;
+      } else {
+        bytes += 128;
+      }
+    }
+  }
+  return bytes;
 }
 
 /**

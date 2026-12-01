@@ -3,6 +3,7 @@ import type {
   ColumnOrField,
   Connection,
   ConnectionConfig,
+  DbEngine,
   SyncDone,
   SyncJobOptions,
   SyncProgress,
@@ -15,12 +16,15 @@ import { getAdapter } from '../adapters/registry';
 import { toConfig, withDatabase } from '../adapters/config';
 import {
   abortError,
+  isAbortError,
+  raceAbort,
   throwIfAborted,
   type CloneJobOpts,
   type CloneJobSession,
   type DbAdapter,
   type LoadSession,
   type PackedWrite,
+  type PrepareOpts,
   type SourceJobSession,
   type TargetJobSession,
   type WriteOpts,
@@ -28,7 +32,22 @@ import {
 import { loadConnections, saveConnections } from '../store/connections';
 import { copySecrets } from '../store/secrets';
 import { columnsFromRows, isSqlEngine, mapRow } from './mapper';
-import { collectUpTo, isSmallTable, prependRows, runCopyPipeline, TablePack, WRITE_BATCH } from './pipeline';
+import { collectUpTo, createMutex, isSmallTable, prependRows, runCopyPipeline, TablePack, WRITE_BATCH } from './pipeline';
+
+/** Max concurrent table workers for cross-engine (mapper) syncs. */
+const MAPPER_CONCURRENCY = 4;
+
+/** Minimum interval between intermediate `sync:progress` IPC events. */
+const PROGRESS_THROTTLE_MS = 80;
+
+/** Local file-backed targets that serialize writes on a single connection. */
+const SINGLE_WRITER_ENGINES = new Set<DbEngine>(['sqlite', 'duckdb']);
+
+/** File-backed sources whose embedded handle should not be opened concurrently. */
+const SINGLE_READER_ENGINES = new Set<DbEngine>(['duckdb']);
+
+type TargetLock = <T>(fn: () => Promise<T>) => Promise<T>;
+const passthroughLock: TargetLock = (fn) => fn();
 
 let active: AbortController | null = null;
 
@@ -89,7 +108,7 @@ export async function runSync(
     log('');
     log('→ opening source connection');
     log(`  ${redactUri(source.engine, source.username, source.host, source.port, source.database, source.ssl)}`, 'muted');
-    await srcAdapter.test(srcCfg);
+    await raceAbort(srcAdapter.test(srcCfg), signal);
     log(`● source ready (${srcAdapter.label})`, 'success');
 
     if (options.clone) {
@@ -98,14 +117,14 @@ export async function runSync(
       }
       cloneName = assertDatabaseName(options.cloneDatabase ?? '');
       log(`→ creating database ${cloneName} on local server (if missing)`);
-      await tgtAdapter.ensureDatabase(tgtCfg, cloneName);
+      await raceAbort(tgtAdapter.ensureDatabase(tgtCfg, cloneName), signal);
       tgtCfg = withDatabase(tgtCfg, cloneName);
       log(`● database ready (${cloneName})`, 'success');
     }
 
     log('→ opening target connection');
     log(`  ${redactUri(target.engine, target.username, target.host, target.port, tgtCfg.database, target.ssl)}`, 'muted');
-    await tgtAdapter.test(tgtCfg);
+    await raceAbort(tgtAdapter.test(tgtCfg), signal);
     log(`● target ready (${tgtAdapter.label})`, 'success');
     log('');
     // Redis has no tables to drop — Clear data is a single FLUSHDB on the selected DB.
@@ -114,7 +133,7 @@ export async function runSync(
         throw new Error('Clear data is only allowed on a local Redis target');
       }
       log('! clearing Redis data (FLUSHDB on selected DB)', 'warn');
-      await tgtAdapter.clearData(tgtCfg);
+      await raceAbort(tgtAdapter.clearData(tgtCfg), signal);
     } else if (options.dropExisting) {
       log('! existing target objects will be dropped and recreated', 'warn');
     }
@@ -135,27 +154,14 @@ export async function runSync(
       signal,
       continueOnError: options.continueOnError,
     };
-    // Shared sockets for the whole job: clone pair, or mapper source/target sessions.
-    let cloneJob: CloneJobSession | undefined;
-    let srcJob: SourceJobSession | undefined;
-    let tgtJob: TargetJobSession | undefined;
-    if (sameEngine && srcAdapter.beginCloneJob) {
-      cloneJob = await srcAdapter.beginCloneJob(srcCfg, tgtCfg, jobOpts);
-      log(`→ job session — ${cloneJob.packMethod} for small tables, ${cloneJob.largeMethod} for large`, 'muted');
-    } else {
-      srcJob = srcAdapter.beginSourceJob ? await srcAdapter.beginSourceJob(srcCfg, { signal }) : undefined;
-      tgtJob = tgtAdapter.beginTargetJob ? await tgtAdapter.beginTargetJob(tgtCfg, jobOpts) : undefined;
-      if (srcJob || tgtJob) {
-        log('→ job session — reuse connections; pack tables under 5k rows', 'muted');
-      }
-    }
     // Job totals start from introspected row counts; COUNT(*) / actual writes refine them.
     const job: JobProgress = {
       completedRows: 0,
       expectedRows: options.resources.reduce((sum, spec) => sum + (spec.rows ?? 0), 0),
       estimates: options.resources.map((spec) => spec.rows ?? 0),
+      inFlight: new Map(),
+      lastSentAt: 0,
     };
-    const pack = new TablePack();
     const indexByKey = new Map<string, number>();
 
     /**
@@ -163,10 +169,15 @@ export async function runSync(
      *
      * @param writePacked - Clone or mapper packed writer.
      * @param method - Log label for this flush.
+     * @param pack - TablePack holding buffered small-table groups.
+     * @param finalize - Optional post-flush hook (used by clone jobs).
+     * @param groups - Optional pre-taken groups.
      */
     const flushPack = async (
       writePacked: CloneJobSession['writePacked'],
       method: string,
+      pack: TablePack,
+      finalize?: (ok: SyncResource[]) => Promise<void>,
       groups?: PackedWrite[],
     ) => {
       const toWrite = groups ?? pack.take();
@@ -176,7 +187,7 @@ export async function runSync(
       log(`        → ${method} (${tableCount} table${tableCount === 1 ? '' : 's'}, ${rowCount.toLocaleString()} rows)`, 'muted');
       const results = await writePacked(toWrite);
       const ok = results.filter((r) => !r.error).map((r) => r.resource);
-      if (ok.length) await cloneJob?.finalizeTables?.(ok);
+      if (ok.length && finalize) await finalize(ok);
       for (const result of results) {
         const key = resourceKey(result.resource);
         const i = indexByKey.get(key) ?? 0;
@@ -193,40 +204,43 @@ export async function runSync(
         completeResource(job, sender, { label: resultLabel, index: i, total, copied: result.rowsWritten });
         rowsCopied += result.rowsWritten;
         resourcesSynced += 1;
-        log(`        ● copied ${result.rowsWritten.toLocaleString()} rows`, 'success');
+        log(`        ● ${resultLabel}: copied ${result.rowsWritten.toLocaleString()} rows`, 'success');
       }
     };
 
-    try {
-      for (let i = 0; i < total; i += 1) {
-        if (signal.aborted) throw abortError();
-        const spec = options.resources[i];
-        const resource: SyncResource = {
-          kind: spec.kind,
-          schema: spec.schema,
-          name: spec.name,
-          rows: spec.rows,
-          sizeBytes: spec.sizeBytes,
-        };
-        const label = resourceLabel(resource);
-        indexByKey.set(resourceKey(resource), i);
-        const n = String(i + 1).padStart(2, '0');
-        const tot = String(total).padStart(2, '0');
-        log(`[${n}/${tot}] ${label}`);
-        sendJobProgress(sender, job, { resource: label, index: i, total, copied: 0, rowsTotal: resource.rows });
+    if (sameEngine && srcAdapter.beginCloneJob) {
+      const cloneJobPromise = srcAdapter.beginCloneJob(srcCfg, tgtCfg, jobOpts);
+      const cloneJob = await raceAbort(cloneJobPromise, signal).catch((err) => {
+        void cloneJobPromise.then((j) => j.abort().catch(() => undefined), () => undefined);
+        throw err;
+      });
+      log(`→ job session — ${cloneJob.packMethod} for small tables, ${cloneJob.largeMethod} for large`, 'muted');
+      const pack = new TablePack();
+      const finalize = cloneJob.finalizeTables ? (ok: SyncResource[]) => cloneJob.finalizeTables!(ok) : undefined;
+      try {
+        for (let i = 0; i < total; i += 1) {
+          throwIfAborted(signal);
+          const spec = options.resources[i];
+          const resource: SyncResource = {
+            kind: spec.kind,
+            schema: spec.schema,
+            name: spec.name,
+            rows: spec.rows,
+            sizeBytes: spec.sizeBytes,
+          };
+          const label = resourceLabel(resource);
+          indexByKey.set(resourceKey(resource), i);
+          const n = String(i + 1).padStart(2, '0');
+          const tot = String(total).padStart(2, '0');
+          log(`[${n}/${tot}] ${label}`);
+          sendJobProgress(sender, job, { resource: label, index: i, total, copied: 0, rowsTotal: resource.rows }, true);
 
-        try {
-          const writer: { writePacked: CloneJobSession['writePacked']; method: string } | undefined = cloneJob
-            ? { writePacked: (batches) => cloneJob.writePacked(batches), method: cloneJob.packMethod }
-            : tgtJob
-              ? { writePacked: (batches) => tgtJob.writePacked(batches), method: 'packed INSERT' }
-              : undefined;
-
-          if (cloneJob && writer) {
+          try {
             const copied = await syncCloneResource({
               session: cloneJob,
               pack,
-              flushPack: (groups) => flushPack(writer.writePacked, writer.method, groups),
+              flushPack: (groups) =>
+                flushPack((batches) => cloneJob.writePacked(batches), cloneJob.packMethod, pack, finalize, groups),
               resource,
               signal,
               sender,
@@ -242,92 +256,215 @@ export async function runSync(
               completeResource(job, sender, { label, index: i, total, copied });
               log(`        ● copied ${copied.toLocaleString()} rows`, 'success');
             }
-            continue;
+          } catch (error) {
+            if (signal.aborted || isAbortError(error)) throw error;
+            const message = error instanceof Error ? error.message : String(error);
+            if (options.continueOnError) {
+              log(`        ✗ ${message}`, 'error');
+              log(`        ! continue on error — skip ${label}`, 'warn');
+              skipResource(job, sender, { label, index: i, total });
+              continue;
+            }
+            throw error;
+          }
+        }
+
+        throwIfAborted(signal);
+        await flushPack((batches) => cloneJob.writePacked(batches), cloneJob.packMethod, pack, finalize);
+        throwIfAborted(signal);
+        await cloneJob.finish();
+      } catch (error) {
+        await cloneJob.abort().catch(() => undefined);
+        throw error;
+      }
+    } else {
+      const workerCount = SINGLE_READER_ENGINES.has(source.engine)
+        ? 1
+        : Math.min(MAPPER_CONCURRENCY, Math.max(1, total));
+      const singleWriter = SINGLE_WRITER_ENGINES.has(target.engine);
+      const withTargetLock: TargetLock = singleWriter ? createMutex() : passthroughLock;
+      const jobAbort = new AbortController();
+      const onUserAbort = () => jobAbort.abort();
+      signal.addEventListener('abort', onUserAbort, { once: true });
+
+      const workerSignal = jobAbort.signal;
+      const workerJobOpts: CloneJobOpts = { ...jobOpts, signal: workerSignal };
+      let sharedTgtJob: TargetJobSession | undefined;
+      let nextIndex = 0;
+      let fatalError: unknown;
+
+      if (singleWriter && tgtAdapter.beginTargetJob) {
+        const tgtPromise = tgtAdapter.beginTargetJob(tgtCfg, workerJobOpts);
+        sharedTgtJob = await raceAbort(tgtPromise, workerSignal).catch((err) => {
+          void tgtPromise.then((j) => j.abort().catch(() => undefined), () => undefined);
+          throw err;
+        });
+      }
+
+      const modeDesc =
+        workerCount > 1
+          ? singleWriter
+            ? `${workerCount} parallel readers → serialized ${tgtAdapter.label} writer`
+            : `${workerCount} parallel table workers`
+          : 'reuse connections';
+      log(`→ mapper pipeline — ${modeDesc}; 20k/16MB batches`, 'muted');
+
+      const runWorker = async () => {
+        let srcJob: SourceJobSession | undefined;
+        let tgtJob: TargetJobSession | undefined = sharedTgtJob;
+        const pack = new TablePack();
+        try {
+          if (srcAdapter.beginSourceJob) {
+            const srcPromise = srcAdapter.beginSourceJob(srcCfg, { signal: workerSignal });
+            srcJob = await raceAbort(srcPromise, workerSignal).catch((err) => {
+              void srcPromise.then((j) => j.abort().catch(() => undefined), () => undefined);
+              throw err;
+            });
+          }
+          if (!singleWriter && tgtAdapter.beginTargetJob) {
+            const tgtPromise = tgtAdapter.beginTargetJob(tgtCfg, workerJobOpts);
+            tgtJob = await raceAbort(tgtPromise, workerSignal).catch((err) => {
+              void tgtPromise.then((j) => j.abort().catch(() => undefined), () => undefined);
+              throw err;
+            });
           }
 
-          if (writer && (srcJob || tgtJob) && isSmallTable(resource)) {
-            const copied = await syncMapperSmall({
-              srcAdapter,
-              tgtAdapter,
-              srcCfg,
-              tgtCfg,
-              srcJob,
-              tgtJob,
-              pack,
-              flushPack: (groups) => flushPack(writer.writePacked, writer.method, groups),
-              resource,
-              options,
-              signal,
-              sender,
-              label,
-              index: i,
-              total,
-              job,
-              log,
-            });
-            if (copied != null) {
+          while (!workerSignal.aborted) {
+            const i = nextIndex;
+            if (i >= total) break;
+            nextIndex += 1;
+
+            const spec = options.resources[i];
+            const resource: SyncResource = {
+              kind: spec.kind,
+              schema: spec.schema,
+              name: spec.name,
+              rows: spec.rows,
+              sizeBytes: spec.sizeBytes,
+            };
+            const label = resourceLabel(resource);
+            indexByKey.set(resourceKey(resource), i);
+            const n = String(i + 1).padStart(2, '0');
+            const tot = String(total).padStart(2, '0');
+            log(`[${n}/${tot}] ${label}`);
+            sendJobProgress(sender, job, { resource: label, index: i, total, copied: 0, rowsTotal: resource.rows }, true);
+
+            try {
+              const flushWorkerPack = async (groups?: PackedWrite[]) => {
+                if (!tgtJob) return;
+                await withTargetLock(() =>
+                  flushPack((batches) => tgtJob!.writePacked(batches), 'packed INSERT', pack, undefined, groups),
+                );
+              };
+
+              if ((srcJob || tgtJob) && tgtJob && isSmallTable(resource)) {
+                const copied = await syncMapperSmall({
+                  srcAdapter,
+                  tgtAdapter,
+                  srcCfg,
+                  tgtCfg,
+                  srcJob,
+                  tgtJob,
+                  pack,
+                  flushPack: flushWorkerPack,
+                  withTargetLock,
+                  resource,
+                  options,
+                  signal: workerSignal,
+                  sender,
+                  label,
+                  index: i,
+                  total,
+                  job,
+                  log,
+                });
+                if (copied != null) {
+                  rowsCopied += copied;
+                  resourcesSynced += 1;
+                  completeResource(job, sender, { label, index: i, total, copied });
+                  log(`        ● ${label}: copied ${copied.toLocaleString()} rows`, 'success');
+                }
+                continue;
+              }
+
+              if (tgtJob && pack.size > 0) {
+                await withTargetLock(() =>
+                  flushPack((batches) => tgtJob!.writePacked(batches), 'packed INSERT', pack),
+                );
+              }
+
+              const copied = await syncOneResource({
+                srcAdapter,
+                tgtAdapter,
+                srcCfg,
+                tgtCfg,
+                srcJob,
+                tgtJob,
+                withTargetLock,
+                resource,
+                options,
+                sameEngine,
+                signal: workerSignal,
+                sender,
+                label,
+                index: i,
+                total,
+                job,
+                log,
+              });
               rowsCopied += copied;
               resourcesSynced += 1;
               completeResource(job, sender, { label, index: i, total, copied });
-              log(`        ● copied ${copied.toLocaleString()} rows`, 'success');
+              log(`        ● ${label}: copied ${copied.toLocaleString()} rows`, 'success');
+            } catch (error) {
+              if (signal.aborted || workerSignal.aborted || isAbortError(error)) {
+                throw error;
+              }
+              const message = error instanceof Error ? error.message : String(error);
+              if (options.continueOnError) {
+                log(`        ✗ ${label}: ${message}`, 'error');
+                log(`        ! continue on error — skip ${label}`, 'warn');
+                skipResource(job, sender, { label, index: i, total });
+                continue;
+              }
+              if (!fatalError) fatalError = error;
+              jobAbort.abort();
+              throw error;
             }
-            continue;
           }
 
-          if (writer) await flushPack(writer.writePacked, writer.method);
+          throwIfAborted(workerSignal);
+          if (tgtJob && pack.size > 0) {
+            await withTargetLock(() =>
+              flushPack((batches) => tgtJob!.writePacked(batches), 'packed INSERT', pack),
+            );
+          }
 
-          const copied = await syncOneResource({
-            srcAdapter,
-            tgtAdapter,
-            srcCfg,
-            tgtCfg,
-            srcJob,
-            tgtJob,
-            resource,
-            options,
-            sameEngine,
-            signal,
-            sender,
-            label,
-            index: i,
-            total,
-            job,
-            log,
-          });
-          rowsCopied += copied;
-          resourcesSynced += 1;
-          completeResource(job, sender, { label, index: i, total, copied });
-          log(`        ● copied ${copied.toLocaleString()} rows`, 'success');
+          throwIfAborted(workerSignal);
+          if (srcJob) await srcJob.finish();
+          if (!singleWriter && tgtJob) await tgtJob.finish();
         } catch (error) {
-          if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
-          const message = error instanceof Error ? error.message : String(error);
-          if (options.continueOnError) {
-            log(`        ✗ ${message}`, 'error');
-            log(`        ! continue on error — skip ${label}`, 'warn');
-            skipResource(job, sender, { label, index: i, total });
-            continue;
+          await srcJob?.abort().catch(() => undefined);
+          if (!singleWriter && tgtJob) await tgtJob.abort().catch(() => undefined);
+          if (!fatalError && !signal.aborted && !isAbortError(error)) {
+            fatalError = error;
+            jobAbort.abort();
           }
           throw error;
         }
-      }
+      };
 
-      const endWriter: { writePacked: CloneJobSession['writePacked']; method: string } | undefined = cloneJob
-        ? { writePacked: (batches) => cloneJob.writePacked(batches), method: cloneJob.packMethod }
-        : tgtJob
-          ? { writePacked: (batches) => tgtJob.writePacked(batches), method: 'packed INSERT' }
-          : undefined;
-      if (endWriter) await flushPack(endWriter.writePacked, endWriter.method);
-
-      if (cloneJob) await cloneJob.finish();
-      else {
-        if (srcJob) await srcJob.finish();
-        if (tgtJob) await tgtJob.finish();
+      try {
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        if (signal.aborted) throw abortError();
+        if (sharedTgtJob) await sharedTgtJob.finish();
+      } catch (error) {
+        await sharedTgtJob?.abort().catch(() => undefined);
+        if (signal.aborted) throw abortError();
+        throw fatalError ?? error;
+      } finally {
+        signal.removeEventListener('abort', onUserAbort);
       }
-    } catch (error) {
-      await cloneJob?.abort().catch(() => undefined);
-      await srcJob?.abort().catch(() => undefined);
-      await tgtJob?.abort().catch(() => undefined);
-      throw error;
     }
 
     log('');
@@ -376,6 +513,7 @@ type SyncOneArgs = {
   tgtCfg: ConnectionConfig;
   srcJob?: SourceJobSession;
   tgtJob?: TargetJobSession;
+  withTargetLock: TargetLock;
   resource: SyncResource;
   options: SyncJobOptions;
   sameEngine: boolean;
@@ -398,6 +536,10 @@ type JobProgress = {
   expectedRows: number;
   /** Per-resource expected counts, refined as COUNT(*) / actual writes arrive. */
   estimates: number[];
+  /** Active per-resource in-flight row counts (summed across parallel workers). */
+  inFlight: Map<number, number>;
+  /** Last timestamp (ms) an IPC progress event was emitted. */
+  lastSentAt: number;
 };
 
 /**
@@ -433,11 +575,12 @@ function completeResource(
   args: { label: string; index: number; total: number; copied: number },
 ): void {
   const { label, index, total, copied } = args;
+  job.inFlight.delete(index);
   const previous = job.estimates[index] ?? 0;
   job.expectedRows = Math.max(job.completedRows + copied, job.expectedRows - previous + copied);
   job.estimates[index] = copied;
   job.completedRows += copied;
-  sendJobProgress(sender, job, { resource: label, index, total, copied: 0, rowsTotal: copied });
+  sendJobProgress(sender, job, { resource: label, index, total, copied: 0, rowsTotal: copied }, true);
 }
 
 /**
@@ -453,10 +596,11 @@ function skipResource(
   args: { label: string; index: number; total: number },
 ): void {
   const { label, index, total } = args;
+  job.inFlight.delete(index);
   const skipped = job.estimates[index] ?? 0;
   job.expectedRows = Math.max(job.completedRows, job.expectedRows - skipped);
   job.estimates[index] = 0;
-  sendJobProgress(sender, job, { resource: label, index, total, copied: 0, rowsTotal: 0 });
+  sendJobProgress(sender, job, { resource: label, index, total, copied: 0, rowsTotal: 0 }, true);
 }
 
 /**
@@ -480,10 +624,12 @@ async function syncCloneResource(args: {
   log: (text: string, tone?: TermLine['tone']) => void;
 }): Promise<number | null> {
   const { session, pack, flushPack, resource, signal, sender, label, index, total, job, log } = args;
-  await session.prepareTable(resource);
+  throwIfAborted(signal);
+  await raceAbort(session.prepareTable(resource), signal);
 
   if (isSmallTable(resource)) {
-    const { rows, rest } = await collectUpTo(session.streamRows(resource), WRITE_BATCH);
+    const { rows, rest } = await collectUpTo(session.streamRows(resource), WRITE_BATCH, signal);
+    throwIfAborted(signal);
     if (!rest) {
       if (!rows.length) {
         await session.finalizeTables?.([resource]);
@@ -529,51 +675,21 @@ async function syncCloneResource(args: {
 }
 
 /**
- * Mapper-path small table: prepare once, buffer rows, pack until 5k.
- *
- * @param args - Adapters/jobs, pack, and resource.
+ * Reads source column metadata (or infers from up to 20 sampled rows) and
+ * returns the mapped row stream without holding any target lock.
  */
-async function syncMapperSmall(args: {
+async function resolveMapperSource(args: {
   srcAdapter: DbAdapter;
   tgtAdapter: DbAdapter;
   srcCfg: ConnectionConfig;
-  tgtCfg: ConnectionConfig;
   srcJob?: SourceJobSession;
-  tgtJob?: TargetJobSession;
-  pack: TablePack;
-  flushPack: (groups?: PackedWrite[]) => Promise<void>;
   resource: SyncResource;
-  options: SyncJobOptions;
+  includeSchema: boolean;
   signal: AbortSignal;
-  sender: BrowserWindow;
-  label: string;
-  index: number;
-  total: number;
-  job: JobProgress;
-  log: (text: string, tone?: TermLine['tone']) => void;
-}): Promise<number | null> {
-  const {
-    srcAdapter,
-    tgtAdapter,
-    srcCfg,
-    tgtCfg,
-    srcJob,
-    tgtJob,
-    pack,
-    flushPack,
-    resource,
-    options,
-    signal,
-    sender,
-    label,
-    index,
-    total,
-    job,
-    log,
-  } = args;
-
+}): Promise<{ source: AsyncIterable<Record<string, unknown>>; columns: ColumnOrField[] }> {
+  const { srcAdapter, tgtAdapter, srcCfg, srcJob, resource, includeSchema, signal } = args;
   let columns: ColumnOrField[] | undefined;
-  if (options.includeSchema) {
+  if (includeSchema) {
     if (srcJob?.readSchema) {
       try {
         columns = await srcJob.readSchema(resource);
@@ -593,52 +709,190 @@ async function syncMapperSmall(args: {
   const raw = srcJob ? srcJob.streamRows(resource, { signal }) : srcAdapter.streamRows(srcCfg, resource, { signal });
   const mapped = mapSourceRows(raw, sqlTarget);
   let source: AsyncIterable<Record<string, unknown>> = mapped;
-  const haveSchema = Boolean(columns && columns.length);
 
-  if (!haveSchema && options.includeSchema) {
+  if ((!columns || !columns.length) && includeSchema) {
     const iterator = mapped[Symbol.asyncIterator]();
     const sample: Record<string, unknown>[] = [];
-    while (sample.length < 20) {
-      const next = await iterator.next();
-      if (next.done) break;
-      sample.push(next.value);
+    try {
+      while (sample.length < 20) {
+        const next = await raceAbort(iterator.next(), signal);
+        if (next.done) break;
+        sample.push(next.value);
+      }
+    } catch (error) {
+      await iterator.return(undefined).catch(() => undefined);
+      throw error;
     }
     columns = sample.length ? columnsFromRows(sample, tgtAdapter.id) : [];
     source = prependRows(sample, iterator);
   }
 
-  const prepareOpts = {
+  return { source, columns: columns ?? [] };
+}
+
+/**
+ * Streams a mapped source into the target load session using `runCopyPipeline`.
+ * Acquires `withTargetLock` only when the first batch (or EOF) arrives, so
+ * parallel readers can pre-buffer batches while a single-writer target commits.
+ */
+async function runTargetLoad(args: {
+  source: AsyncIterable<Record<string, unknown>>;
+  tgtAdapter: DbAdapter;
+  tgtCfg: ConnectionConfig;
+  tgtJob?: TargetJobSession;
+  resource: SyncResource;
+  writeOpts: WriteOpts;
+  columns: ColumnOrField[];
+  prepareOpts?: PrepareOpts;
+  withTargetLock: TargetLock;
+  onProgress: (copied: number) => void;
+  onMethod: (method: string) => void;
+  signal: AbortSignal;
+}): Promise<number> {
+  const {
+    source,
+    tgtAdapter,
+    tgtCfg,
+    tgtJob,
+    resource,
+    writeOpts,
+    columns,
+    prepareOpts,
+    withTargetLock,
+    onProgress,
+    onMethod,
+    signal,
+  } = args;
+
+  const prepare = async () => {
+    if (!prepareOpts) return;
+    if (tgtJob) await tgtJob.prepareTarget(resource, prepareOpts);
+    else await tgtAdapter.prepareTarget(tgtCfg, resource, prepareOpts);
+  };
+
+  let methodLogged = false;
+  const logOnce = (method: string) => {
+    if (methodLogged) return;
+    methodLogged = true;
+    onMethod(method);
+  };
+
+  return runCopyPipeline({
+    source,
+    writeBatch: async () => undefined,
+    onProgress,
+    signal,
+    consumeWith: async (firstBatch, drain) => {
+      await withTargetLock(async () => {
+        throwIfAborted(signal);
+        await prepare();
+        if (!firstBatch) return;
+        const session: LoadSession = tgtJob
+          ? await tgtJob.beginLoad(resource, { ...writeOpts, columns })
+          : tgtAdapter.beginLoad
+            ? await tgtAdapter.beginLoad(tgtCfg, resource, { ...writeOpts, columns })
+            : writeRowsSession(tgtAdapter, tgtCfg, resource, writeOpts);
+        logOnce(session.method);
+        try {
+          await drain((rows) => session.writeBatch(rows));
+          await session.finish();
+        } catch (error) {
+          await session.abort().catch(() => undefined);
+          throw error;
+        }
+      });
+    },
+  });
+}
+
+/**
+ * Mapper-path small table: prepare once, buffer rows, pack until 5k.
+ * If the table exceeds 5k rows, streams the overflow through `runTargetLoad`
+ * without buffering the entire table in memory.
+ *
+ * @param args - Adapters/jobs, pack, and resource.
+ */
+async function syncMapperSmall(args: {
+  srcAdapter: DbAdapter;
+  tgtAdapter: DbAdapter;
+  srcCfg: ConnectionConfig;
+  tgtCfg: ConnectionConfig;
+  srcJob?: SourceJobSession;
+  tgtJob?: TargetJobSession;
+  pack: TablePack;
+  flushPack: (groups?: PackedWrite[]) => Promise<void>;
+  withTargetLock: TargetLock;
+  resource: SyncResource;
+  options: SyncJobOptions;
+  signal: AbortSignal;
+  sender: BrowserWindow;
+  label: string;
+  index: number;
+  total: number;
+  job: JobProgress;
+  log: (text: string, tone?: TermLine['tone']) => void;
+}): Promise<number | null> {
+  const {
+    srcAdapter,
+    tgtAdapter,
+    srcCfg,
+    tgtCfg,
+    srcJob,
+    tgtJob,
+    pack,
+    flushPack,
+    withTargetLock,
+    resource,
+    options,
+    signal,
+    sender,
+    label,
+    index,
+    total,
+    job,
+    log,
+  } = args;
+
+  const { source, columns } = await resolveMapperSource({
+    srcAdapter,
+    tgtAdapter,
+    srcCfg,
+    srcJob,
+    resource,
+    includeSchema: options.includeSchema,
+    signal,
+  });
+
+  const prepareOpts: PrepareOpts = {
     dropExisting: options.dropExisting,
     disableFk: options.disableFk,
     includeSchema: options.includeSchema,
-    columns: columns ?? [],
+    columns,
   };
-  if (tgtJob) await tgtJob.prepareTarget(resource, prepareOpts);
-  else await tgtAdapter.prepareTarget(tgtCfg, resource, prepareOpts);
+  await withTargetLock(async () => {
+    throwIfAborted(signal);
+    if (tgtJob) await tgtJob.prepareTarget(resource, prepareOpts);
+    else await tgtAdapter.prepareTarget(tgtCfg, resource, prepareOpts);
+  });
 
-  const { rows, rest } = await collectUpTo(source, WRITE_BATCH);
+  const { rows, rest } = await collectUpTo(source, WRITE_BATCH, signal);
   if (rest) {
     await flushPack();
-    log(`        → packed INSERT`, 'muted');
-    const writeOpts: WriteOpts = { signal, disableFk: options.disableFk };
-    /**
-     * Writes one overflow chunk through the job session or a fresh writeRows.
-     *
-     * @param chunk - Rows sharing this table's schema.
-     */
-    const writeChunk = async (chunk: Record<string, unknown>[]) => {
-      if (!chunk.length) return;
-      if (tgtJob) await tgtJob.writePacked([{ resource, rows: chunk }]);
-      else await tgtAdapter.writeRows(tgtCfg, resource, chunk, writeOpts);
-    };
-    let copied = rows.length;
-    await writeChunk(rows);
-    sendJobProgress(sender, job, { resource: label, index, total, copied, rowsTotal: resource.rows });
-    for (const chunk of await drainChunks(rest, WRITE_BATCH)) {
-      await writeChunk(chunk);
-      copied += chunk.length;
-      sendJobProgress(sender, job, { resource: label, index, total, copied, rowsTotal: resource.rows });
-    }
+    const overflowSource = prependRows(rows, rest[Symbol.asyncIterator]());
+    const copied = await runTargetLoad({
+      source: overflowSource,
+      tgtAdapter,
+      tgtCfg,
+      tgtJob,
+      resource,
+      writeOpts: { signal, disableFk: options.disableFk },
+      columns,
+      withTargetLock,
+      onProgress: (n) => sendJobProgress(sender, job, { resource: label, index, total, copied: n, rowsTotal: resource.rows }),
+      onMethod: (method) => log(`        → ${label}: ${method}`, 'muted'),
+      signal,
+    });
+    sendJobProgress(sender, job, { resource: label, index, total, copied, rowsTotal: resource.rows }, true);
     return copied;
   }
 
@@ -649,38 +903,19 @@ async function syncMapperSmall(args: {
 }
 
 /**
- * Drains a leftover iterator into WRITE_BATCH chunks.
- *
- * @param source - Remaining rows after collectUpTo overflow.
- * @param batchSize - Chunk size.
- * @returns Chunks in order (last may be short).
- */
-async function drainChunks(source: AsyncIterable<Record<string, unknown>>, batchSize: number): Promise<Record<string, unknown>[][]> {
-  const chunks: Record<string, unknown>[][] = [];
-  let batch: Record<string, unknown>[] = [];
-  for await (const row of source) {
-    batch.push(row);
-    if (batch.length >= batchSize) {
-      chunks.push(batch);
-      batch = [];
-    }
-  }
-  if (batch.length) chunks.push(batch);
-  return chunks;
-}
-
-/**
  * Pushes overall copy progress to the renderer. Percent stays under 100% until
  * `sync:done` so a finished log line cannot fill the bar while tables remain.
  *
  * @param sender - Window that opened the sync view.
  * @param job - Shared job totals (mutated when a better COUNT is known).
  * @param args - Current resource and rows written so far for it.
+ * @param force - Bypass throttle for table boundaries.
  */
 function sendJobProgress(
   sender: BrowserWindow,
   job: JobProgress,
   args: { resource: string; index: number; total: number; copied: number; rowsTotal?: number },
+  force = false,
 ): void {
   if (sender.isDestroyed()) return;
   const { resource, index, total, copied, rowsTotal } = args;
@@ -690,10 +925,19 @@ function sendJobProgress(
     job.expectedRows = Math.max(0, job.expectedRows - estimate + rowsTotal);
     job.estimates[index] = rowsTotal;
   }
-  const jobRowsCopied = job.completedRows + copied;
+  if (copied > 0) {
+    job.inFlight.set(index, copied);
+  }
+  let inFlightRows = 0;
+  for (const n of job.inFlight.values()) inFlightRows += n;
+  const jobRowsCopied = job.completedRows + inFlightRows;
   if (jobRowsCopied > job.expectedRows) {
     job.expectedRows = jobRowsCopied;
   }
+  const now = Date.now();
+  if (!force && now - job.lastSentAt < PROGRESS_THROTTLE_MS) return;
+  job.lastSentAt = now;
+
   const fraction =
     job.expectedRows > 0
       ? jobRowsCopied / job.expectedRows
@@ -729,6 +973,7 @@ async function syncOneResource(args: SyncOneArgs): Promise<number> {
     tgtCfg,
     srcJob,
     tgtJob,
+    withTargetLock,
     resource,
     options,
     sameEngine,
@@ -746,9 +991,10 @@ async function syncOneResource(args: SyncOneArgs): Promise<number> {
    *
    * @param copied - Rows written for this resource so far.
    * @param rowsTotal - Expected rows for this resource, when known.
+   * @param force - Bypass IPC throttle.
    */
-  const reportProgress = (copied: number, rowsTotal?: number) => {
-    sendJobProgress(sender, job, { resource: label, index, total, copied, rowsTotal });
+  const reportProgress = (copied: number, rowsTotal?: number, force = false) => {
+    sendJobProgress(sender, job, { resource: label, index, total, copied, rowsTotal }, force);
   };
 
   // Native clone keeps types, indexes, auto_increment, and enums that reconstructed DDL drops.
@@ -764,74 +1010,37 @@ async function syncOneResource(args: SyncOneArgs): Promise<number> {
     return stats.rowsWritten;
   }
 
-  let columns: ColumnOrField[] | undefined;
-  if (options.includeSchema) {
-    if (srcJob?.readSchema) {
-      try {
-        columns = await srcJob.readSchema(resource);
-      } catch {
-        columns = undefined;
-      }
-    } else if (srcAdapter.readSchema) {
-      try {
-        columns = await srcAdapter.readSchema(srcCfg, resource);
-      } catch {
-        columns = undefined;
-      }
-    }
-  }
-
-  const sqlTarget = isSqlEngine(tgtAdapter.id);
-  const writeOpts: WriteOpts = { signal, disableFk: options.disableFk };
-  const raw = srcJob ? srcJob.streamRows(resource, { signal }) : srcAdapter.streamRows(srcCfg, resource, { signal });
-  const mapped = mapSourceRows(raw, sqlTarget);
-
-  let source: AsyncIterable<Record<string, unknown>> = mapped;
-  const haveSchema = Boolean(columns && columns.length);
-
-  if (!haveSchema && options.includeSchema) {
-    const iterator = mapped[Symbol.asyncIterator]();
-    const sample: Record<string, unknown>[] = [];
-    while (sample.length < 20) {
-      const next = await iterator.next();
-      if (next.done) break;
-      sample.push(next.value);
-    }
-    columns = sample.length ? columnsFromRows(sample, tgtAdapter.id) : [];
-    source = prependRows(sample, iterator);
-  }
-
-  const prepareOpts = {
-    dropExisting: options.dropExisting,
-    disableFk: options.disableFk,
+  const { source, columns } = await resolveMapperSource({
+    srcAdapter,
+    tgtAdapter,
+    srcCfg,
+    srcJob,
+    resource,
     includeSchema: options.includeSchema,
-    columns: columns ?? [],
-  };
-  if (tgtJob) await tgtJob.prepareTarget(resource, prepareOpts);
-  else await tgtAdapter.prepareTarget(tgtCfg, resource, prepareOpts);
+    signal,
+  });
 
-  const session: LoadSession = tgtJob
-    ? await tgtJob.beginLoad(resource, { ...writeOpts, columns })
-    : tgtAdapter.beginLoad
-      ? await tgtAdapter.beginLoad(tgtCfg, resource, { ...writeOpts, columns })
-      : writeRowsSession(tgtAdapter, tgtCfg, resource, writeOpts);
-  log(`        → ${session.method}`, 'muted');
-
-  try {
-    const copied = await runCopyPipeline({
-      source,
-      writeBatch: (rows) => session.writeBatch(rows),
-      onProgress: (n) => reportProgress(n, resource.rows),
-      signal,
-      batchSize: WRITE_BATCH,
-    });
-    await session.finish();
-    reportProgress(copied, resource.rows);
-    return copied;
-  } catch (error) {
-    await session.abort().catch(() => undefined);
-    throw error;
-  }
+  const copied = await runTargetLoad({
+    source,
+    tgtAdapter,
+    tgtCfg,
+    tgtJob,
+    resource,
+    writeOpts: { signal, disableFk: options.disableFk },
+    columns,
+    prepareOpts: {
+      dropExisting: options.dropExisting,
+      disableFk: options.disableFk,
+      includeSchema: options.includeSchema,
+      columns,
+    },
+    withTargetLock,
+    onProgress: (n) => reportProgress(n, resource.rows),
+    onMethod: (method) => log(`        → ${label}: ${method}`, 'muted'),
+    signal,
+  });
+  reportProgress(copied, resource.rows, true);
+  return copied;
 }
 
 /**

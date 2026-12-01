@@ -116,6 +116,7 @@ function ConfigSwitch({
  * @param options - Connections offered in the dropdown.
  * @param value - Selected connection id.
  * @param onChange - Selection handler.
+ * @param hideSelect - Hides the connection dropdown (e.g. when cloning a database).
  * @param children - Advanced config toggles.
  */
 function ConnectionPicker({
@@ -124,6 +125,7 @@ function ConnectionPicker({
   options,
   value,
   onChange,
+  hideSelect = false,
   children,
 }: {
   role: 'source' | 'target';
@@ -131,6 +133,7 @@ function ConnectionPicker({
   options: Connection[];
   value: string;
   onChange: (v: string) => void;
+  hideSelect?: boolean;
   children: ReactNode;
 }) {
   const isSource = role === 'source';
@@ -151,27 +154,29 @@ function ConnectionPicker({
           </span>
         </div>
       </div>
-      <Select value={value} onValueChange={(v) => v && onChange(v)}>
-        <SelectTrigger className='w-full max-w-3xs'>
-          <SelectValue
-            placeholder={
-              isSource ? 'Choose a cloud database' : 'Choose a local database'
-            }
-          />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectGroup>
-            {options.map((c) => (
-              <SelectItem key={c.id} value={c.id}>
-                {c.name}
-                <span className='text-muted-foreground'>
-                  {c.provider ? ` · ${c.provider}` : ''}
-                </span>
-              </SelectItem>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
+      {!hideSelect && (
+        <Select value={value} onValueChange={(v) => v && onChange(v)}>
+          <SelectTrigger className='w-full max-w-3xs'>
+            <SelectValue
+              placeholder={
+                isSource ? 'Choose a cloud database' : 'Choose a local database'
+              }
+            />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              {options.map((c) => (
+                <SelectItem key={c.id} value={c.id}>
+                  {c.name}
+                  <span className='text-muted-foreground'>
+                    {c.provider ? ` · ${c.provider}` : ''}
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      )}
       {children}
     </div>
   );
@@ -242,6 +247,7 @@ export function SyncView({
   const [warning, setWarning] = useState<MappingWarning | null>(null);
   const [result, setResult] = useState<SyncDone | null>(null);
   const [progress, setProgress] = useState<SyncProgress | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const unsubRef = useRef<Array<() => void>>([]);
 
   const source = connections.find((c) => c.id === sourceId);
@@ -365,6 +371,7 @@ export function SyncView({
     setLines([]);
     setResult(null);
     setProgress(null);
+    setCancelling(false);
     setPhase('running');
 
     const offLog = window.electronAPI.sync.onLog((line) => {
@@ -375,6 +382,7 @@ export function SyncView({
     });
     const offDone = window.electronAPI.sync.onDone((done) => {
       setResult(done);
+      setCancelling(false);
       setPhase('done');
       clearListeners();
       if (done.clonedConnectionId) void onRefresh?.();
@@ -403,6 +411,7 @@ export function SyncView({
         ...prev,
         { text: started.error ?? 'Failed to start sync', tone: 'error' },
       ]);
+      setCancelling(false);
       setPhase('done');
       clearListeners();
     }
@@ -412,7 +421,13 @@ export function SyncView({
    * Aborts the in-flight sync in the main process.
    */
   async function cancelRunning() {
-    await window.electronAPI.sync.cancel();
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      await window.electronAPI.sync.cancel();
+    } catch {
+      setCancelling(false);
+    }
   }
 
   /**
@@ -478,7 +493,8 @@ export function SyncView({
                 connection={target}
                 options={local}
                 value={targetId}
-                onChange={setTargetId}>
+                onChange={setTargetId}
+                hideSelect={clone}>
                 <label className='mt-2 flex cursor-pointer items-start gap-2 text-xs'>
                   <Checkbox
                     checked={clone}
@@ -654,10 +670,13 @@ export function SyncView({
                 ? `${compactRows(progress.jobRowsCopied)} / ${compactRows(progress.jobRowsTotal)} rows · ${compactRows(progress.remaining)} remaining${progress.resource ? ` · ${progress.resource}` : ''}`
                 : progress && progress.jobRowsCopied > 0
                   ? `${compactRows(progress.jobRowsCopied)} rows copied${progress.resource ? ` · ${progress.resource}` : ''}`
-                  : `Copying ${selectedTables.length} objects to ${target?.name}…`}
+                  : `Copying ${selectedTables.length} objects to ${clone && cloneDatabase.trim() ? cloneDatabase.trim() : target?.name}…`}
             </span>
-            <Button variant='outline' onClick={() => void cancelRunning()}>
-              Cancel
+            <Button
+              variant='outline'
+              disabled={cancelling}
+              onClick={() => void cancelRunning()}>
+              {cancelling ? 'Cancelling…' : 'Cancel'}
             </Button>
           </>
         ) : (
@@ -670,7 +689,7 @@ export function SyncView({
               {result?.cancelled
                 ? 'Cancelled'
                 : result?.ok
-                  ? `Synced ${result.resourcesSynced} objects to ${target?.name}`
+                  ? `Synced ${result.resourcesSynced} objects to ${clone && cloneDatabase.trim() ? cloneDatabase.trim() : target?.name}`
                   : (result?.error ?? 'Sync failed')}
             </span>
             <div className='flex items-center gap-2'>

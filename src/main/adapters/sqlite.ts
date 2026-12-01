@@ -2,6 +2,7 @@ import type BetterSqlite3 from 'better-sqlite3';
 import type { ConnectionConfig, SyncResource } from '@shared/types';
 import {
   inferSqlType,
+  isAbortError,
   quoteIdent,
   throwIfAborted,
   toJsonValue,
@@ -155,6 +156,7 @@ function writeSqlitePacked(
         db.exec(`RELEASE SAVEPOINT ${name}`);
         results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
       } catch (error) {
+        if (opts.signal?.aborted || isAbortError(error)) throw error;
         try {
           db.exec(`ROLLBACK TO SAVEPOINT ${name}`);
         } catch {
@@ -282,6 +284,7 @@ function openSqliteLoadSession(
   const restore = suspendSqliteIndexes(db, resource.name);
   let stmt: BetterSqlite3.Statement | undefined;
   let keys: string[] | undefined = opts.columns?.map((c) => c.name).filter(Boolean);
+  let params: unknown[] = [];
   let finished = false;
   return {
     method: 'SQLite transaction',
@@ -294,10 +297,16 @@ function openSqliteLoadSession(
         const colList = keys.map((k) => quoteIdent(k)).join(', ');
         const placeholders = keys.map(() => '?').join(', ');
         stmt = db.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
+        params = new Array(keys.length);
       }
-      for (const row of rows) {
-        throwIfAborted(opts.signal);
-        stmt.run(keys.map((k) => serialize(row[k])));
+      const keyCount = keys.length;
+      for (let i = 0; i < rows.length; i += 1) {
+        if ((i & 511) === 0) throwIfAborted(opts.signal);
+        const row = rows[i];
+        for (let k = 0; k < keyCount; k += 1) {
+          params[k] = serialize(row[keys[k]]);
+        }
+        stmt.run(params);
       }
       return { rowsWritten: rows.length };
     },

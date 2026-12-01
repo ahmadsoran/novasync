@@ -47,6 +47,24 @@ async function clearLocalRedisData(
 }
 
 /**
+ * Applies a state patch to one saved connection using the latest on-disk snapshot
+ * so concurrent introspections do not overwrite one another.
+ *
+ * @param userDataPath - Electron userData directory.
+ * @param id - Connection id to update.
+ * @param patch - Fields to merge into the matching connection.
+ */
+function patchStoredConnection(
+  userDataPath: string,
+  id: string,
+  patch: Partial<Connection>,
+): void {
+  const latest = loadConnections(userDataPath);
+  const updated = latest.map((c) => (c.id === id ? { ...c, ...patch } : c));
+  saveConnections(userDataPath, updated);
+}
+
+/**
  * Registers connection, sync, and window IPC handlers.
  *
  * @param userDataPath - Electron userData directory.
@@ -116,17 +134,18 @@ export function registerIpc(userDataPath: string, getWindow: () => BrowserWindow
     try {
       const adapter = getAdapter(connection.engine);
       const resources = await adapter.introspect(toConfig(userDataPath, connection));
-      const updated = connections.map((c) =>
-        c.id === id ? { ...c, tables: resources, status: 'connected' as const, lastError: undefined } : c,
-      );
-      saveConnections(userDataPath, updated);
+      patchStoredConnection(userDataPath, id, {
+        tables: resources,
+        status: 'connected',
+        lastError: undefined,
+      });
       return { ok: true, resources };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const updated = connections.map((c) =>
-        c.id === id ? { ...c, status: 'error' as const, lastError: message } : c,
-      );
-      saveConnections(userDataPath, updated);
+      patchStoredConnection(userDataPath, id, {
+        status: 'error',
+        lastError: message,
+      });
       return { ok: false, resources: [], error: message };
     }
   });

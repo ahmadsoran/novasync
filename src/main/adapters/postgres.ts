@@ -10,6 +10,7 @@ import { hostOf, portOf, withDatabase } from './config';
 import {
   abortError,
   inferSqlType,
+  isAbortError,
   quoteIdent,
   throwIfAborted,
   toJsonValue,
@@ -253,13 +254,17 @@ async function copyableColumns(client: Client, resource: SyncResource): Promise<
 }
 
 /**
- * Opens a bulk-load session: one connection, one transaction, indexes dropped.
+ * Immediately tears down a Postgres client socket on cancellation so active
+ * queries / COPY streams stop instead of hanging `end()` or `ROLLBACK`.
  *
- * @param client - Already-connected target client (owned by the session).
- * @param resource - Destination table.
- * @param opts - FK / abort / columns.
- * @returns Load session that COPY-ingests batches.
+ * @param client - Open pg Client.
  */
+function forceClosePg(client: Client): void {
+  const internal = client as unknown as { connection?: { stream?: { destroy: () => void } } };
+  internal.connection?.stream?.destroy();
+  void client.end().catch(() => undefined);
+}
+
 /**
  * Opens a bulk-load session: one connection, one transaction, indexes dropped.
  *
@@ -280,6 +285,7 @@ async function openLoadSession(
     await client.query('SET session_replication_role = replica');
   }
   await client.query('BEGIN');
+  await client.query('SET LOCAL synchronous_commit = off');
   const restore = await suspendIndexes(client, resource);
   let columns = opts.columns?.map((c) => c.name).filter(Boolean);
   let finished = false;
@@ -303,11 +309,11 @@ async function openLoadSession(
     async abort() {
       if (finished) return;
       finished = true;
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Connection may already be dead.
+      if (opts.signal?.aborted) {
+        if (sessionOpts.close) forceClosePg(client);
+        return;
       }
+      await client.query('ROLLBACK').catch(() => undefined);
       if (sessionOpts.close) await client.end().catch(() => undefined);
     },
   };
@@ -401,7 +407,9 @@ async function copyPostgresLargeOn(
     opts.onProgress?.(copied, copied);
     return { rowsWritten: copied };
   } catch (error) {
-    await tgt.query('ROLLBACK').catch(() => undefined);
+    if (!opts.signal?.aborted && !isAbortError(error)) {
+      await tgt.query('ROLLBACK').catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -436,6 +444,7 @@ async function writePostgresPacked(
         await tgt.query(`RELEASE SAVEPOINT ${name}`);
         results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
       } catch (error) {
+        if (opts.signal?.aborted || isAbortError(error)) throw error;
         await tgt.query(`ROLLBACK TO SAVEPOINT ${name}`).catch(() => undefined);
         const message = error instanceof Error ? error.message : String(error);
         results.push({ resource: batch.resource, rowsWritten: 0, error: message });
@@ -448,7 +457,9 @@ async function writePostgresPacked(
     await tgt.query('COMMIT');
     return results;
   } catch (error) {
-    await tgt.query('ROLLBACK').catch(() => undefined);
+    if (!opts.signal?.aborted && !isAbortError(error)) {
+      await tgt.query('ROLLBACK').catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -466,14 +477,18 @@ async function* streamPostgresRows(
   resource: SyncResource,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
+  throwIfAborted(signal);
   const qs = new QueryStream(`SELECT * FROM ${tableSql(resource)}`, [], { batchSize: 5000 });
   const stream = client.query(qs);
+  const onAbort = () => stream.destroy(abortError());
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     for await (const row of stream as AsyncIterable<Record<string, unknown>>) {
       throwIfAborted(signal);
       yield row;
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     stream.destroy();
   }
 }
@@ -549,8 +564,10 @@ async function openPostgresCloneJob(
       },
       finish: closeBoth,
       abort: async () => {
-        await tgt.query('ROLLBACK').catch(() => undefined);
-        await closeBoth();
+        if (closed) return;
+        closed = true;
+        forceClosePg(src);
+        forceClosePg(tgt);
       },
     };
   } catch (error) {
@@ -636,7 +653,11 @@ async function openPostgresSourceJob(
       }
     },
     finish: close,
-    abort: close,
+    abort: async () => {
+      if (closed) return;
+      closed = true;
+      forceClosePg(client);
+    },
   };
 }
 
@@ -666,8 +687,9 @@ async function openPostgresTargetJob(cfg: ConnectionConfig, opts: CloneJobOpts):
       },
       finish: close,
       abort: async () => {
-        await client.query('ROLLBACK').catch(() => undefined);
-        await close();
+        if (closed) return;
+        closed = true;
+        forceClosePg(client);
       },
     };
   } catch (error) {

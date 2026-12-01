@@ -4,6 +4,7 @@ import { assertDatabaseName } from '@shared/uri';
 import { hostOf, portOf, withDatabase } from './config';
 import {
   inferSqlType,
+  isAbortError,
   throwIfAborted,
   toJsonValue,
   type CloneJobOpts,
@@ -153,14 +154,15 @@ async function* streamMssqlRows(
   const table = tableSql(resource);
   const request = pool.request();
   request.stream = true;
-  const pending: Record<string, unknown>[] = [];
+  let pending: Record<string, unknown>[] = [];
+  let head = 0;
   let done = false;
   let error: unknown;
   let notify: (() => void) | undefined;
 
   request.on('row', (row: Record<string, unknown>) => {
     pending.push(row);
-    if (pending.length > 2000) request.pause();
+    if (pending.length - head > 8000) request.pause();
     notify?.();
   });
   request.on('error', (err: Error) => {
@@ -171,15 +173,30 @@ async function* streamMssqlRows(
     done = true;
     notify?.();
   });
+  throwIfAborted(signal);
+  const onAbort = () => {
+    try {
+      request.cancel();
+    } catch {
+      // Query not active yet.
+    }
+    notify?.();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
   void request.query(`SELECT * FROM ${table}`);
 
   try {
     while (true) {
       throwIfAborted(signal);
       if (error) throw error;
-      if (pending.length) {
-        const row = pending.shift()!;
-        if (pending.length < 500) request.resume();
+      if (head < pending.length) {
+        const row = pending[head];
+        head += 1;
+        if (head >= pending.length) {
+          pending = [];
+          head = 0;
+        }
+        if (pending.length - head < 2000) request.resume();
         const mapped: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
         yield mapped;
@@ -191,6 +208,7 @@ async function* streamMssqlRows(
       });
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     try {
       request.cancel();
     } catch {
@@ -210,10 +228,13 @@ async function prepareMssqlTargetOn(
   pool: sql.ConnectionPool,
   resource: SyncResource,
   opts: PrepareOpts,
+  skipFk = false,
 ): Promise<void> {
   const schema = resource.schema ?? 'dbo';
   const table = tableSql(resource);
-  if (opts.disableFk) await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+  if (opts.disableFk && !skipFk) {
+    await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+  }
   await pool.request().query(`IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = '${schema.replaceAll("'", "''")}') EXEC('CREATE SCHEMA ${quoteMssql(schema)}')`);
   if (opts.dropExisting) {
     await pool.request().query(`IF OBJECT_ID('${schema.replaceAll("'", "''")}.${resource.name.replaceAll("'", "''")}', 'U') IS NOT NULL DROP TABLE ${table}`);
@@ -253,6 +274,7 @@ async function writeMssqlPacked(
         if (batch.rows.length) await insertMssqlBatch(pool, tableSql(batch.resource), batch.rows, opts.signal);
         results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
       } catch (error) {
+        if (opts.signal?.aborted || isAbortError(error)) throw error;
         await pool.request().query(`ROLLBACK TRANSACTION ${name}`).catch(() => undefined);
         const message = error instanceof Error ? error.message : String(error);
         results.push({ resource: batch.resource, rowsWritten: 0, error: message });
@@ -265,7 +287,9 @@ async function writeMssqlPacked(
     await pool.request().query('COMMIT');
     return results;
   } catch (error) {
-    await pool.request().query('ROLLBACK').catch(() => undefined);
+    if (!opts.signal?.aborted && !isAbortError(error)) {
+      await pool.request().query('ROLLBACK').catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -283,10 +307,10 @@ async function openMssqlLoadSession(
   pool: sql.ConnectionPool,
   resource: SyncResource,
   opts: LoadOpts,
-  sessionOpts: { close: boolean },
+  sessionOpts: { close: boolean; skipFk?: boolean },
 ): Promise<LoadSession> {
   const table = tableSql(resource);
-  if (opts.disableFk) {
+  if (opts.disableFk && !sessionOpts.skipFk) {
     await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
   }
   await pool.request().query('BEGIN TRANSACTION');
@@ -307,7 +331,9 @@ async function openMssqlLoadSession(
     async abort() {
       if (finished) return;
       finished = true;
-      await pool.request().query('ROLLBACK').catch(() => undefined);
+      if (!opts.signal?.aborted) {
+        await pool.request().query('ROLLBACK').catch(() => undefined);
+      }
       if (sessionOpts.close) await pool.close().catch(() => undefined);
     },
   };
@@ -414,6 +440,9 @@ export const mssqlAdapter: DbAdapter = {
 
   async beginTargetJob(cfg, opts) {
     const pool = await sql.connect(poolConfig(cfg));
+    if (opts.disableFk) {
+      await pool.request().query('EXEC sp_msforeachtable "ALTER TABLE ? NOCHECK CONSTRAINT all"');
+    }
     let closed = false;
     const close = async () => {
       if (closed) return;
@@ -421,12 +450,14 @@ export const mssqlAdapter: DbAdapter = {
       await pool.close().catch(() => undefined);
     };
     return {
-      prepareTarget: (resource, prepareOpts) => prepareMssqlTargetOn(pool, resource, prepareOpts),
+      prepareTarget: (resource, prepareOpts) => prepareMssqlTargetOn(pool, resource, prepareOpts, true),
       writePacked: (batches) => writeMssqlPacked(pool, batches, opts),
-      beginLoad: (resource, loadOpts) => openMssqlLoadSession(pool, resource, loadOpts, { close: false }),
+      beginLoad: (resource, loadOpts) => openMssqlLoadSession(pool, resource, loadOpts, { close: false, skipFk: true }),
       finish: close,
       abort: async () => {
-        await pool.request().query('ROLLBACK').catch(() => undefined);
+        if (!opts.signal?.aborted) {
+          await pool.request().query('ROLLBACK').catch(() => undefined);
+        }
         await close();
       },
     };

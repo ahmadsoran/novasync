@@ -3,13 +3,25 @@ import {
   CopyIcon,
   EraserIcon,
   RefreshCwIcon,
+  SearchIcon,
   ShieldCheckIcon,
   Table2Icon,
   Trash2Icon,
+  XIcon,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { Separator } from '@/components/ui/separator';
+import { cn } from '@/lib/utils';
 import { ENGINE_LABELS, getEngineMeta, redactUri } from '@shared/engines';
 import { parseConnectionUri, redactStoredUri } from '@shared/uri';
 import { formatRows } from '@/lib/format';
@@ -95,12 +107,20 @@ export function ConnectionDetailView({
   onDeleted: () => Promise<void> | void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [tableQuery, setTableQuery] = useState('');
   const [clearError, setClearError] = useState('');
   const [copied, setCopied] = useState(false);
   const meta = getEngineMeta(connection.engine);
   const canClearData =
     connection.kind === 'local' && connection.engine === 'redis';
   const fields = displayFields(connection);
+  const trimmedTableQuery = tableQuery.trim().toLowerCase();
+  const visibleTables = trimmedTableQuery
+    ? connection.tables.filter((t) =>
+        `${t.schema ? `${t.schema}.` : ''}${t.name}`.toLowerCase().includes(trimmedTableQuery),
+      )
+    : connection.tables;
 
   /**
    * Copies the redacted connection string to the clipboard.
@@ -164,6 +184,7 @@ export function ConnectionDetailView({
     setBusy(true);
     try {
       await window.electronAPI.connections.delete(connection.id);
+      setConfirmDeleteOpen(false);
       await onDeleted();
     } finally {
       setBusy(false);
@@ -209,8 +230,11 @@ export function ConnectionDetailView({
             variant='outline'
             onClick={() => void refreshTables()}
             disabled={busy}>
-            <RefreshCwIcon data-icon='inline-start' />
-            Refresh
+            <RefreshCwIcon
+              data-icon='inline-start'
+              className={cn(busy && 'animate-spin')}
+            />
+            {busy ? 'Refreshing...' : 'Refresh'}
           </Button>
           {canClearData && (
             <Button
@@ -223,7 +247,7 @@ export function ConnectionDetailView({
           )}
           <Button
             variant='outline'
-            onClick={() => void remove()}
+            onClick={() => setConfirmDeleteOpen(true)}
             disabled={busy}>
             <Trash2Icon data-icon='inline-start' />
             Delete
@@ -290,20 +314,46 @@ export function ConnectionDetailView({
         </dl>
 
         <div className='flex flex-col gap-2'>
-          <div className='flex items-center justify-between'>
+          <div className='flex items-center justify-between gap-3'>
             <span className='flex items-center gap-2 text-sm font-medium'>
               <Table2Icon className='size-4 text-muted-foreground' />
               {meta.resourceLabel}
               <span className='font-mono text-xs text-muted-foreground'>
-                {connection.tables.length}
+                {trimmedTableQuery
+                  ? `${visibleTables.length}/${connection.tables.length}`
+                  : connection.tables.length}
               </span>
             </span>
+            {connection.tables.length > 8 && (
+              <div className='relative w-56'>
+                <SearchIcon className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground' />
+                <Input
+                  value={tableQuery}
+                  onChange={(e) => setTableQuery(e.target.value)}
+                  placeholder={`Filter ${meta.resourceLabel.toLowerCase()}...`}
+                  className='h-7 pr-7 pl-8 text-xs'
+                />
+                {tableQuery && (
+                  <button
+                    type='button'
+                    onClick={() => setTableQuery('')}
+                    aria-label='Clear filter'
+                    className='absolute top-1/2 right-1.5 flex size-4 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:text-foreground'>
+                    <XIcon className='size-3' />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {connection.tables.length === 0 ? (
             <div className='rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground'>
               No {meta.resourceLabel.toLowerCase()} introspected yet. Click
               Refresh to scan this database.
+            </div>
+          ) : visibleTables.length === 0 ? (
+            <div className='rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground'>
+              No {meta.resourceLabel.toLowerCase()} match &ldquo;{tableQuery}&rdquo;.
             </div>
           ) : (
             <div className='rounded-lg border border-border'>
@@ -312,7 +362,7 @@ export function ConnectionDetailView({
                 <span className='w-20 text-right'>Rows</span>
                 <span className='w-20 text-right'>Size</span>
               </div>
-              {connection.tables.map((t, i) => (
+              {visibleTables.map((t, i) => (
                 <div key={`${t.schema ?? ''}.${t.name}`}>
                   {i > 0 && <Separator />}
                   <div className='flex items-center gap-3 px-3 py-2 text-sm'>
@@ -337,6 +387,29 @@ export function ConnectionDetailView({
           )}
         </div>
       </div>
+
+      <Dialog open={confirmDeleteOpen} onOpenChange={setConfirmDeleteOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete connection?</DialogTitle>
+            <DialogDescription>
+              This removes <span className='font-medium text-foreground'>{connection.name}</span>{' '}
+              and its saved credentials from NovaSync. Your database itself will not be modified.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant='outline'
+              onClick={() => setConfirmDeleteOpen(false)}
+              disabled={busy}>
+              Cancel
+            </Button>
+            <Button variant='destructive' onClick={() => void remove()} disabled={busy}>
+              {busy ? 'Deleting...' : 'Delete'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

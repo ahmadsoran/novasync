@@ -4,13 +4,16 @@ import { Button } from '@/components/ui/button';
 /**
  * Empty-state landing view shown when no connection is selected.
  *
+ * @param hasConnections - Whether at least one connection exists yet.
  * @param onAdd - Opens the add-connection form.
  * @param onSync - Opens the sync page.
  */
 export function WelcomeView({
+  hasConnections,
   onAdd,
   onSync,
 }: {
+  hasConnections?: boolean;
   onAdd: () => void;
   onSync: () => void;
 }) {
@@ -33,14 +36,29 @@ export function WelcomeView({
       </p>
 
       <div className="mt-6 flex items-center gap-2">
-        <Button onClick={onSync}>
-          <RefreshCwIcon data-icon="inline-start" />
-          Start a sync
-        </Button>
-        <Button variant="outline" onClick={onAdd}>
-          <PlusIcon data-icon="inline-start" />
-          Add connection
-        </Button>
+        {hasConnections ? (
+          <>
+            <Button onClick={onSync}>
+              <RefreshCwIcon data-icon="inline-start" />
+              Start a sync
+            </Button>
+            <Button variant="outline" onClick={onAdd}>
+              <PlusIcon data-icon="inline-start" />
+              Add connection
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button onClick={onAdd}>
+              <PlusIcon data-icon="inline-start" />
+              Add connection
+            </Button>
+            <Button variant="outline" onClick={onSync}>
+              <RefreshCwIcon data-icon="inline-start" />
+              Start a sync
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );

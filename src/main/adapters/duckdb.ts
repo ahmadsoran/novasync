@@ -2,7 +2,9 @@ import { promisify } from 'node:util';
 import type { ConnectionConfig, SyncResource } from '@shared/types';
 import {
   inferSqlType,
+  isAbortError,
   quoteIdent,
+  raceAbort,
   throwIfAborted,
   toJsonValue,
   type CloneJobOpts,
@@ -180,6 +182,7 @@ async function writeDuckPacked(
       results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
     } catch (error) {
       await handle.run('ROLLBACK').catch(() => undefined);
+      if (opts.signal?.aborted || isAbortError(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       results.push({ resource: batch.resource, rowsWritten: 0, error: message });
       if (!opts.continueOnError) throw error;
@@ -337,9 +340,10 @@ export const duckdbAdapter: DbAdapter = {
     return {
       readSchema: (resource) => readDuckSchemaOn(handle.all, resource),
       async *streamRows(resource, streamOpts) {
-        const rows = await handle.all(`SELECT * FROM ${duckTable(resource)}`);
+        const signal = streamOpts?.signal ?? opts?.signal;
+        const rows = await raceAbort(handle.all(`SELECT * FROM ${duckTable(resource)}`), signal);
         for (const row of rows) {
-          throwIfAborted(streamOpts?.signal ?? opts?.signal);
+          throwIfAborted(signal);
           const mapped: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(row)) mapped[k] = toJsonValue(v);
           yield mapped;

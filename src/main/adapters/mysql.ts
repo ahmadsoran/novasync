@@ -6,7 +6,9 @@ import { assertDatabaseName } from '@shared/uri';
 import { loadDataRow } from '../sync/tsv';
 import { hostOf, portOf, withDatabase } from './config';
 import {
+  abortError,
   inferSqlType,
+  isAbortError,
   quoteIdent,
   throwIfAborted,
   toJsonValue,
@@ -25,8 +27,9 @@ import {
   type WriteOpts,
 } from './types';
 
-/** Fallback INSERT chunk when LOAD DATA is unavailable. */
-const INSERT_BATCH = 1000;
+/** Fallback INSERT caps when LOAD DATA is unavailable (stays under 65,535 placeholders). */
+const MAX_INSERT_ROWS = 2500;
+const MAX_INSERT_PARAMS = 60_000;
 
 /**
  * Builds mysql2 connection options from NovaSync config.
@@ -78,6 +81,21 @@ async function connect(
  */
 function callbackConnection(conn: mysql.Connection): CallbackConnection {
   return (conn as unknown as { connection: CallbackConnection }).connection;
+}
+
+/**
+ * Immediately destroys the MySQL socket on abort so active streams or writes
+ * stop instead of waiting in the command queue for `ROLLBACK` / `end()`.
+ *
+ * @param conn - Open promise Connection.
+ */
+function forceCloseMysql(conn: mysql.Connection): void {
+  const raw = conn as unknown as { destroy?: () => void };
+  if (typeof raw.destroy === 'function') {
+    raw.destroy();
+  } else {
+    void conn.end().catch(() => undefined);
+  }
 }
 
 /**
@@ -182,11 +200,12 @@ async function insertBatch(
   throwIfAborted(signal);
   const keys = Object.keys(rows[0]);
   if (!keys.length) return;
-  for (let offset = 0; offset < rows.length; offset += INSERT_BATCH) {
+  const colList = keys.map((k) => q(k)).join(', ');
+  const rowPh = `(${keys.map(() => '?').join(', ')})`;
+  const chunkSize = Math.min(MAX_INSERT_ROWS, Math.max(1, Math.floor(MAX_INSERT_PARAMS / keys.length)));
+  for (let offset = 0; offset < rows.length; offset += chunkSize) {
     throwIfAborted(signal);
-    const chunk = rows.slice(offset, offset + INSERT_BATCH);
-    const colList = keys.map((k) => q(k)).join(', ');
-    const rowPh = `(${keys.map(() => '?').join(', ')})`;
+    const chunk = rows.slice(offset, offset + chunkSize);
     const placeholders = chunk.map(() => rowPh).join(', ');
     const values = chunk.flatMap((row) => keys.map((k) => serialize(row[k])));
     await conn.query(`INSERT INTO ${tableSql} (${colList}) VALUES ${placeholders}`, values);
@@ -272,13 +291,17 @@ async function* streamSelect(
   sql: string,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
-  const stream = callbackConnection(conn).query(sql).stream({ highWaterMark: 1000, objectMode: true });
+  throwIfAborted(signal);
+  const stream = callbackConnection(conn).query(sql).stream({ highWaterMark: 5000, objectMode: true });
+  const onAbort = () => stream.destroy(abortError());
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     for await (const row of stream as AsyncIterable<Record<string, unknown>>) {
       throwIfAborted(signal);
       yield row;
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     if (!stream.destroyed) stream.destroy();
   }
 }
@@ -505,8 +528,10 @@ async function copyMysqlLargeOn(
     }
     await tgt.query('COMMIT');
   } catch (error) {
-    await tgt.query('ROLLBACK').catch(() => undefined);
-    await restoreMysqlIndexes(tgt, [...restore, ...fk]).catch(() => undefined);
+    if (!opts.signal?.aborted && !isAbortError(error)) {
+      await tgt.query('ROLLBACK').catch(() => undefined);
+      await restoreMysqlIndexes(tgt, [...restore, ...fk]).catch(() => undefined);
+    }
     throw error;
   }
   await restoreMysqlIndexes(tgt, [...restore, ...fk]);
@@ -545,6 +570,7 @@ async function writeMysqlPacked(
         await tgt.query(`RELEASE SAVEPOINT ${name}`);
         results.push({ resource: batch.resource, rowsWritten: batch.rows.length });
       } catch (error) {
+        if (opts.signal?.aborted || isAbortError(error)) throw error;
         await tgt.query(`ROLLBACK TO SAVEPOINT ${name}`).catch(() => undefined);
         const message = error instanceof Error ? error.message : String(error);
         results.push({ resource: batch.resource, rowsWritten: 0, error: message });
@@ -557,7 +583,9 @@ async function writeMysqlPacked(
     await tgt.query('COMMIT');
     return results;
   } catch (error) {
-    await tgt.query('ROLLBACK').catch(() => undefined);
+    if (!opts.signal?.aborted && !isAbortError(error)) {
+      await tgt.query('ROLLBACK').catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -630,8 +658,10 @@ async function openMysqlCloneJob(
         await closeBoth();
       },
       async abort() {
-        await tgt.query('ROLLBACK').catch(() => undefined);
-        await closeBoth();
+        if (closed) return;
+        closed = true;
+        forceCloseMysql(src);
+        forceCloseMysql(tgt);
       },
     };
   } catch (error) {
@@ -671,7 +701,11 @@ async function openMysqlSourceJob(
       }
     },
     finish: close,
-    abort: close,
+    abort: async () => {
+      if (closed) return;
+      closed = true;
+      forceCloseMysql(conn);
+    },
   };
 }
 
@@ -757,8 +791,9 @@ async function openMysqlTargetJob(cfg: ConnectionConfig, opts: CloneJobOpts): Pr
       },
       finish: close,
       abort: async () => {
-        await conn.query('ROLLBACK').catch(() => undefined);
-        await close();
+        if (closed) return;
+        closed = true;
+        forceCloseMysql(conn);
       },
     };
   } catch (error) {
@@ -812,6 +847,10 @@ async function openMysqlLoadSession(
     async abort() {
       if (finished) return;
       finished = true;
+      if (opts.signal?.aborted) {
+        if (sessionOpts.close) forceCloseMysql(conn);
+        return;
+      }
       await conn.query('ROLLBACK').catch(() => undefined);
       await restoreMysqlIndexes(conn, restore).catch(() => undefined);
       if (sessionOpts.close) await conn.end().catch(() => undefined);

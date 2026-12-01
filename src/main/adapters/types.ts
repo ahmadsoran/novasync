@@ -334,6 +334,16 @@ export interface DbAdapter {
 }
 
 /**
+ * Returns true when an error represents job cancellation.
+ *
+ * @param error - Thrown value.
+ * @returns Whether `error` is an `AbortError`.
+ */
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+/**
  * Throws if an abort signal has already fired.
  *
  * @param signal - Optional abort signal.
@@ -343,6 +353,34 @@ export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw abortError();
   }
+}
+
+/**
+ * Races an async operation against an AbortSignal so stalled driver calls
+ * fail immediately when the user cancels a sync job.
+ *
+ * @param promise - Pending async operation.
+ * @param signal - Optional abort signal.
+ * @returns Resolved value of `promise`.
+ * @throws AbortError immediately when `signal` aborts.
+ */
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**

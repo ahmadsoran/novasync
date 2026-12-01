@@ -114,22 +114,84 @@ export function App() {
   }
 
   /**
-   * Moves a connection into a folder or out to the kind root.
+   * Re-introspects one or more connections and reloads from disk.
    *
-   * @param id - Connection id.
+   * @param ids - Connection ids to refresh.
+   */
+  async function refreshConnections(ids: string[]) {
+    if (ids.length === 0) return;
+    await Promise.allSettled(
+      ids.map((id) => window.electronAPI.connections.introspect(id)),
+    );
+    await refresh();
+  }
+
+  /**
+   * Re-introspects every database inside a folder and reloads connections.
+   *
+   * @param folderId - Target folder id.
+   */
+  async function refreshFolder(folderId: string) {
+    const ids = connections.filter((c) => c.folderId === folderId).map((c) => c.id);
+    await refreshConnections(ids);
+  }
+
+  /**
+   * Moves one or more connections into a folder or out to the kind root.
+   *
+   * @param ids - Connection ids to move.
    * @param folderId - Destination folder, or null to ungroup.
    */
-  async function moveConnection(id: string, folderId: string | null) {
+  async function moveConnections(ids: string[], folderId: string | null) {
+    const targets = connections.filter((c) => ids.includes(c.id));
+    if (targets.length === 0) return;
+    await Promise.all(
+      targets.map((connection) => {
+        const { status: _status, tables: _tables, lastError: _lastError, ...rest } = connection;
+        void _status;
+        void _tables;
+        void _lastError;
+        return window.electronAPI.connections.save({
+          ...rest,
+          folderId: folderId ?? undefined,
+        });
+      }),
+    );
+    await refresh();
+  }
+
+  /**
+   * Renames a saved connection while preserving its secrets and status.
+   *
+   * @param id - Connection id.
+   * @param name - New display name.
+   */
+  async function renameConnection(id: string, name: string) {
     const connection = connections.find((c) => c.id === id);
-    if (!connection) return;
+    const trimmed = name.trim();
+    if (!connection || !trimmed || trimmed === connection.name) return;
     const { status: _status, tables: _tables, lastError: _lastError, ...rest } = connection;
     void _status;
     void _tables;
     void _lastError;
     await window.electronAPI.connections.save({
       ...rest,
-      folderId: folderId ?? undefined,
+      name: trimmed,
     });
+    await refresh();
+  }
+
+  /**
+   * Deletes one or more saved connections and returns to welcome if the active view was removed.
+   *
+   * @param ids - Connection ids to delete.
+   */
+  async function deleteConnections(ids: string[]) {
+    if (ids.length === 0) return;
+    await Promise.all(ids.map((id) => window.electronAPI.connections.delete(id)));
+    if (view.kind === 'detail' && ids.includes(view.id)) {
+      setView({ kind: 'welcome' });
+    }
     await refresh();
   }
 
@@ -221,11 +283,15 @@ export function App() {
           syncRunning={syncJob?.phase === 'running'}
           onSelect={(id) => setView({ kind: 'detail', id })}
           onAdd={() => setView({ kind: 'add' })}
-          onSync={() => openSync()}
+          onSync={(sourceId) => openSync(sourceId)}
           onCreateFolder={(kind) => createFolder(kind)}
           onUpdateFolder={updateFolder}
           onDeleteFolder={deleteFolder}
-          onMoveConnection={moveConnection}
+          onRefreshFolder={refreshFolder}
+          onRefreshConnections={refreshConnections}
+          onMoveConnections={moveConnections}
+          onRenameConnection={renameConnection}
+          onDeleteConnections={deleteConnections}
         />
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
           {showSyncView ? (
@@ -254,7 +320,11 @@ export function App() {
                   }}
                 />
               ) : (
-                <WelcomeView onAdd={() => setView({ kind: 'add' })} onSync={() => openSync()} />
+                <WelcomeView
+                  hasConnections={connections.length > 0}
+                  onAdd={() => setView({ kind: 'add' })}
+                  onSync={() => openSync()}
+                />
               )}
             </div>
           ) : null}
