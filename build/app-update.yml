@@ -1,0 +1,5 @@
+provider: github
+owner: ahmadsoran
+repo: novasync
+releaseType: release
+updaterCacheDirName: novasync-updater

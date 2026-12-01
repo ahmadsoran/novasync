@@ -1,5 +1,6 @@
 import { app, BrowserWindow, Menu, session, shell } from 'electron';
 import path from 'node:path';
+import { GITHUB_REPO_URL } from './updater';
 
 const PROD_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'";
@@ -59,12 +60,36 @@ export function createMainWindow(): BrowserWindow {
 
 /**
  * Installs a minimal application menu (File / Edit / View / Help).
+ *
+ * @param onCheckUpdates - Optional callback invoked when the user clicks "Check for Updates…".
  */
-export function installAppMenu(): void {
+export function installAppMenu(onCheckUpdates?: () => void): void {
   const isMac = process.platform === 'darwin';
+  const checkUpdatesItem: Electron.MenuItemConstructorOptions = {
+    label: 'Check for Updates…',
+    click: () => {
+      onCheckUpdates?.();
+    },
+  };
   const template: Electron.MenuItemConstructorOptions[] = [
     ...(isMac
-      ? [{ role: 'appMenu' as const }]
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about' as const },
+              checkUpdatesItem,
+              { type: 'separator' as const },
+              { role: 'services' as const },
+              { type: 'separator' as const },
+              { role: 'hide' as const },
+              { role: 'hideOthers' as const },
+              { role: 'unhide' as const },
+              { type: 'separator' as const },
+              { role: 'quit' as const },
+            ],
+          },
+        ]
       : [
           {
             label: 'File',
@@ -76,10 +101,11 @@ export function installAppMenu(): void {
     {
       role: 'help',
       submenu: [
+        ...(!isMac ? [checkUpdatesItem, { type: 'separator' as const }] : []),
         {
-          label: 'NovaSync',
+          label: 'NovaSync on GitHub',
           click: () => {
-            void shell.openExternal('https://github.com/novasync/novasync');
+            void shell.openExternal(GITHUB_REPO_URL);
           },
         },
       ],

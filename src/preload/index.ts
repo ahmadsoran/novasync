@@ -8,6 +8,7 @@ import type {
   SyncJobOptions,
   SyncProgress,
   TermLine,
+  UpdateState,
 } from '@shared/types';
 
 /**
@@ -57,6 +58,23 @@ const api: ElectronAPI = {
       const listener = (_event: unknown, done: SyncDone) => callback(done);
       ipcRenderer.on('sync:done', listener);
       return () => ipcRenderer.removeListener('sync:done', listener);
+    },
+  },
+  updates: {
+    getState: () => ipcRenderer.invoke('updates:getState'),
+    check: () => ipcRenderer.invoke('updates:check'),
+    download: () => ipcRenderer.invoke('updates:download'),
+    install: () => ipcRenderer.invoke('updates:install'),
+    openRelease: () => ipcRenderer.invoke('updates:openRelease'),
+    onStateChange: (callback) => {
+      const listener = (_event: unknown, state: UpdateState) => callback(state);
+      ipcRenderer.on('updates:state', listener);
+      return () => ipcRenderer.removeListener('updates:state', listener);
+    },
+    onOpenDialog: (callback) => {
+      const listener = () => callback();
+      ipcRenderer.on('updates:open', listener);
+      return () => ipcRenderer.removeListener('updates:open', listener);
     },
   },
 };

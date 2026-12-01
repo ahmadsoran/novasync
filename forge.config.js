@@ -7,6 +7,7 @@ const { FuseV1Options, FuseVersion } = require('@electron/fuses');
 
 const { mainConfig } = require('./webpack.main.config');
 const { rendererConfig } = require('./webpack.renderer.config');
+const { writeUpdateManifests } = require('./scripts/update-manifests');
 
 const iconBase = path.resolve(__dirname, 'assets/icons/icon');
 
@@ -76,7 +77,10 @@ module.exports = {
     appCategoryType: 'public.app-category.developer-tools',
     icon: iconBase,
     asar: true,
-    extraResource: [path.resolve(__dirname, 'assets/icons')],
+    extraResource: [
+      path.resolve(__dirname, 'assets/icons'),
+      path.resolve(__dirname, 'build/app-update.yml'),
+    ],
   },
   hooks: {
     /**
@@ -87,6 +91,14 @@ module.exports = {
     preMake: async () => {
       patchRpmSpecTemplate(__dirname);
     },
+    /**
+     * Generates electron-updater `latest*.yml` manifests alongside Forge artifacts.
+     *
+     * @param {import('@electron-forge/shared-types').ResolvedForgeConfig} _config - Resolved Forge config.
+     * @param {import('@electron-forge/shared-types').ForgeMakeResult[]} makeResults - Maker outputs.
+     * @returns {Promise<import('@electron-forge/shared-types').ForgeMakeResult[]>} Updated make results.
+     */
+    postMake: async (_config, makeResults) => writeUpdateManifests(makeResults),
     /**
      * Copies webpack-external native modules into the staged app before
      * electron-rebuild runs against that folder.
@@ -119,7 +131,8 @@ module.exports = {
         getAppBuilderConfig: async () => ({
           productName: 'NovaSync',
           appId: 'com.novasync.app',
-          artifactName: '${productName} Setup ${version} ${arch}.${ext}',
+          // Avoid spaces so GitHub Releases preserves exact filename matching latest.yml.
+          artifactName: '${productName}-Setup-${version}-${arch}.${ext}',
           icon: path.resolve(__dirname, 'assets/icons/icon.ico'),
           // Empty list disables auto GitHub publish (null still infers GH_TOKEN in CI).
           publish: [],

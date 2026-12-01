@@ -182,3 +182,29 @@ export type OpenFileFilter = {
   name: string;
   extensions: string[];
 };
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+/**
+ * Snapshot of the GitHub OTA auto-updater state shared with the renderer.
+ */
+export type UpdateState = {
+  phase: UpdatePhase;
+  currentVersion: string;
+  availableVersion?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  downloadPercent?: number;
+  /** False when the running build cannot apply updates in-place (e.g. .deb/.rpm or unsigned macOS). */
+  canAutoInstall: boolean;
+  error?: string;
+  /** True when the latest check was explicitly triggered by the user. */
+  manual?: boolean;
+};

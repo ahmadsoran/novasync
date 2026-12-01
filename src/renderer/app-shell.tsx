@@ -5,8 +5,15 @@ import { WelcomeView } from '@/components/welcome-view';
 import { AddConnectionView } from '@/components/add-connection-view';
 import { ConnectionDetailView } from '@/components/connection-detail-view';
 import { SyncView, type SyncJobSnapshot } from '@/components/sync-view';
+import { UpdateDialog } from '@/components/update-dialog';
 import { cn } from '@/lib/utils';
-import type { Connection, ConnectionFolder, ConnectionInput, ConnectionKind } from '@shared/types';
+import type {
+  Connection,
+  ConnectionFolder,
+  ConnectionInput,
+  ConnectionKind,
+  UpdateState,
+} from '@shared/types';
 import {
   engineHasServerCatalog,
   FOLDER_COLOR_PALETTE,
@@ -30,6 +37,8 @@ export function App() {
   const [view, setView] = useState<View>({ kind: 'welcome' });
   const [syncJob, setSyncJob] = useState<SyncJobSnapshot | null>(null);
   const [syncReturnSourceId, setSyncReturnSourceId] = useState<string | undefined>();
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     const [list, folderList] = await Promise.all([
@@ -43,6 +52,39 @@ export function App() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    let active = true;
+    void window.electronAPI.updates.getState().then((initial) => {
+      if (active) setUpdateState(initial);
+    });
+    const offState = window.electronAPI.updates.onStateChange((next) => {
+      setUpdateState(next);
+    });
+    const offOpen = window.electronAPI.updates.onOpenDialog(() => {
+      setUpdateDialogOpen(true);
+    });
+    return () => {
+      active = false;
+      offState();
+      offOpen();
+    };
+  }, []);
+
+  /**
+   * Opens the update dialog and triggers a fresh check unless an update is already staged.
+   */
+  function openUpdateCheck() {
+    setUpdateDialogOpen(true);
+    if (
+      updateState?.phase !== 'available' &&
+      updateState?.phase !== 'downloading' &&
+      updateState?.phase !== 'downloaded' &&
+      updateState?.phase !== 'checking'
+    ) {
+      void window.electronAPI.updates.check();
+    }
+  }
 
   const activeId = view.kind === 'detail' ? view.id : null;
   const active = connections.find((c) => c.id === activeId);
@@ -273,6 +315,8 @@ export function App() {
         job={syncJob}
         syncActive={view.kind === 'sync'}
         onOpenSync={() => openSync()}
+        updateState={updateState}
+        onOpenUpdate={() => setUpdateDialogOpen(true)}
       />
       <div className="flex min-h-0 flex-1">
         <AppSidebar
@@ -292,6 +336,8 @@ export function App() {
           onMoveConnections={moveConnections}
           onRenameConnection={renameConnection}
           onDeleteConnections={deleteConnections}
+          updateState={updateState}
+          onOpenUpdates={openUpdateCheck}
         />
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
           {showSyncView ? (
@@ -330,6 +376,15 @@ export function App() {
           ) : null}
         </main>
       </div>
+      <UpdateDialog
+        open={updateDialogOpen}
+        onOpenChange={setUpdateDialogOpen}
+        state={updateState}
+        onCheck={() => void window.electronAPI.updates.check()}
+        onDownload={() => void window.electronAPI.updates.download()}
+        onInstall={() => void window.electronAPI.updates.install()}
+        onOpenRelease={() => void window.electronAPI.updates.openRelease()}
+      />
     </div>
   );
 }

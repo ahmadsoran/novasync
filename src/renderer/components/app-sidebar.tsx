@@ -39,7 +39,7 @@ import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { ENGINE_LABELS } from '@shared/engines';
 import { FOLDER_COLOR_PALETTE } from '@shared/uri';
-import type { Connection, ConnectionFolder, ConnectionKind } from '@shared/types';
+import type { Connection, ConnectionFolder, ConnectionKind, UpdateState } from '@shared/types';
 import { KindGlyph, StatusDot } from '@/components/db-visuals';
 import { ContextMenu, type ContextMenuItem } from '@/components/context-menu';
 
@@ -497,6 +497,8 @@ export function AppSidebar({
   onMoveConnections,
   onRenameConnection,
   onDeleteConnections,
+  updateState,
+  onOpenUpdates,
 }: {
   connections: Connection[];
   folders: ConnectionFolder[];
@@ -514,6 +516,8 @@ export function AppSidebar({
   onMoveConnections: (ids: string[], folderId: string | null) => Promise<void> | void;
   onRenameConnection: (id: string, name: string) => Promise<void> | void;
   onDeleteConnections: (ids: string[]) => Promise<void> | void;
+  updateState?: UpdateState | null;
+  onOpenUpdates?: () => void;
 }) {
   const [menu, setMenu] = useState<OpenMenuState | null>(null);
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
@@ -1394,7 +1398,7 @@ export function AppSidebar({
         </div>
       ) : null}
 
-      <div className="border-t border-border p-3">
+      <div className="flex flex-col gap-2 border-t border-border p-3">
         <Button
           className="w-full"
           onClick={() => onSync()}
@@ -1406,6 +1410,30 @@ export function AppSidebar({
           />
           {syncRunning ? 'Sync in progress' : 'Sync databases'}
         </Button>
+        {updateState && onOpenUpdates ? (
+          <div className="flex items-center justify-between px-0.5 font-mono text-[11px] text-muted-foreground">
+            <span>v{updateState.currentVersion}</span>
+            <button
+              type="button"
+              onClick={onOpenUpdates}
+              className={cn(
+                'transition-colors hover:text-foreground',
+                (updateState.phase === 'available' || updateState.phase === 'downloaded') &&
+                  'font-medium text-primary hover:text-primary/80',
+              )}
+            >
+              {updateState.phase === 'checking'
+                ? 'Checking…'
+                : updateState.phase === 'downloaded'
+                  ? `Restart to v${updateState.availableVersion}`
+                  : updateState.phase === 'downloading'
+                    ? `Updating ${updateState.downloadPercent ?? 0}%`
+                    : updateState.phase === 'available'
+                      ? `Update v${updateState.availableVersion}`
+                      : 'Check for updates'}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {menu && (

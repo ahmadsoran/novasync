@@ -1,8 +1,9 @@
-import { MinusIcon, SquareIcon, XIcon, ZapIcon } from 'lucide-react';
+import { DownloadIcon, MinusIcon, RotateCwIcon, SquareIcon, XIcon, ZapIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { compactRows } from '@/lib/format';
 import { Spinner } from '@/components/ui/spinner';
 import type { SyncJobSnapshot } from '@/components/sync-view';
+import type { UpdateState } from '@shared/types';
 
 /**
  * Compact label for the title-bar sync chip.
@@ -50,14 +51,22 @@ export function TitleBar({
   job,
   syncActive,
   onOpenSync,
+  updateState,
+  onOpenUpdate,
 }: {
   subtitle?: string;
   job?: SyncJobSnapshot | null;
   syncActive?: boolean;
   onOpenSync?: () => void;
+  updateState?: UpdateState | null;
+  onOpenUpdate?: () => void;
 }) {
   const isMac = window.electronAPI.platform === 'darwin';
   const showChip = Boolean(job && !syncActive);
+  const showUpdateChip =
+    updateState?.phase === 'available' ||
+    updateState?.phase === 'downloading' ||
+    updateState?.phase === 'downloaded';
   const failed = job?.phase === 'done' && !job.result?.ok && !job.result?.cancelled;
   const succeeded = job?.phase === 'done' && Boolean(job.result?.ok);
   const rowsHint =
@@ -80,6 +89,34 @@ export function TitleBar({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {showUpdateChip && updateState ? (
+          <button
+            type="button"
+            className={cn(
+              'no-drag flex min-w-0 max-w-48 items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[11px] transition-colors',
+              updateState.phase === 'downloaded'
+                ? 'border-success/40 bg-success/10 text-success hover:bg-success/15'
+                : 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15',
+            )}
+            onClick={onOpenUpdate}
+            aria-label="Open software update details"
+          >
+            {updateState.phase === 'downloading' ? (
+              <Spinner className="size-3" />
+            ) : updateState.phase === 'downloaded' ? (
+              <RotateCwIcon className="size-3 shrink-0" />
+            ) : (
+              <DownloadIcon className="size-3 shrink-0" />
+            )}
+            <span className="truncate">
+              {updateState.phase === 'downloaded'
+                ? 'Restart to update'
+                : updateState.phase === 'downloading'
+                  ? `Updating ${updateState.downloadPercent ?? 0}%`
+                  : `v${updateState.availableVersion}`}
+            </span>
+          </button>
+        ) : null}
         {showChip && job ? (
           <button
             type="button"

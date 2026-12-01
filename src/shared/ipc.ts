@@ -11,6 +11,7 @@ import type {
   SyncProgress,
   TermLine,
   TestConnectionResult,
+  UpdateState,
 } from './types';
 
 /**
@@ -47,6 +48,15 @@ export type ElectronAPI = {
     onLog: (callback: (line: TermLine) => void) => () => void;
     onProgress: (callback: (progress: SyncProgress) => void) => () => void;
     onDone: (callback: (done: SyncDone) => void) => () => void;
+  };
+  updates: {
+    getState: () => Promise<UpdateState>;
+    check: () => Promise<UpdateState>;
+    download: () => Promise<void>;
+    install: () => Promise<void>;
+    openRelease: () => Promise<void>;
+    onStateChange: (callback: (state: UpdateState) => void) => () => void;
+    onOpenDialog: (callback: () => void) => () => void;
   };
 };
 

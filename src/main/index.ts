@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import started from 'electron-squirrel-startup';
 import type { OpenFileFilter } from '@shared/types';
 import { registerIpc } from './ipc';
+import { checkForUpdates, initUpdater } from './updater';
 import {
   createMainWindow,
   installAppMenu,
@@ -19,8 +20,29 @@ let mainWindow: BrowserWindow | null = null;
  */
 function boot(): void {
   installProductionCsp();
-  installAppMenu();
+  installAppMenu(() => {
+    const created = !mainWindow || mainWindow.isDestroyed();
+    const target = created ? createMainWindow() : mainWindow!;
+    if (created) {
+      mainWindow = target;
+      target.on('closed', () => {
+        mainWindow = null;
+      });
+    } else if (target.isMinimized()) {
+      target.restore();
+    }
+    target.focus();
+    if (created) {
+      target.webContents.once('did-finish-load', () => {
+        if (!target.isDestroyed()) target.webContents.send('updates:open');
+      });
+    } else {
+      target.webContents.send('updates:open');
+    }
+    void checkForUpdates(true);
+  });
   registerIpc(app.getPath('userData'), () => mainWindow);
+  initUpdater();
   ipcMain.handle(
     'dialog:openFile',
     async (event, filters?: OpenFileFilter[]) => {

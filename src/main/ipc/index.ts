@@ -8,6 +8,13 @@ import { loadFolders, saveFolders } from '../store/folders';
 import { deleteSecrets, setSecret } from '../store/secrets';
 import { mappingWarning } from '../sync/mapper';
 import { cancelSync, runSync } from '../sync/runner';
+import {
+  checkForUpdates,
+  downloadUpdate,
+  getUpdateState,
+  installUpdate,
+  openReleasePage,
+} from '../updater';
 
 /**
  * FLUSHDB a local Redis connection and refresh introspected key groups.
@@ -219,6 +226,14 @@ export function registerIpc(userDataPath: string, getWindow: () => BrowserWindow
   ipcMain.handle('sync:cancel', async () => {
     cancelSync();
   });
+
+  ipcMain.handle('updates:getState', async () => getUpdateState());
+  ipcMain.handle('updates:check', async () => checkForUpdates(true));
+  ipcMain.handle('updates:download', async () => downloadUpdate());
+  ipcMain.handle('updates:install', async () => {
+    installUpdate();
+  });
+  ipcMain.handle('updates:openRelease', async () => openReleasePage());
 
   ipcMain.on('window:minimize', (event) => {
     BrowserWindow.fromWebContents(event.sender)?.minimize();
